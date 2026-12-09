@@ -59,3 +59,5 @@ The protocol used 8 searches, 12 inspections, 16 model turns and a $1 stop per r
 ## Validation
 
 140 focused tests passed, plus installation-patch and SDK-isolation checks. The upstream PR is applied to current main; the Paperena adapter applies the same code to its pinned RefWarden revision. The final 39-reference run predates the subsequent claim-specific book extraction change, which was tested separately on the four original Goodfellow claims and in unit/integration tests.
+
+Paperena installation was also exercised through `feedback setup refwarden` in a fresh clone and environment. Installation, cverify, SDK isolation and retrieval-patch checks passed. The final `feedback check refwarden` authentication probe reached an existing macOS runtime error: `time.CLOCK_BOOTTIME` is unavailable. The full readiness command therefore did not pass on this machine; this PR does not change that shared authentication runtime.
