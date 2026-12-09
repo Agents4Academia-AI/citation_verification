@@ -724,8 +724,9 @@ def _parallel_map(items: list, fn, max_workers: int) -> list:
 
 
 def _max_output_tokens(n_items: int) -> int:
-    """Output-token cap for a chunk of ``n_items`` (one small JSON object each)."""
-    return min(16384, max(512, 256 * n_items))
+    """Bound grouped verdicts and optional evidence quotations with enough headroom."""
+    return min(16384, max(4096, 256 * n_items))
+
 
 
 # ───────────────────────────────────────────────────────────────
