@@ -35,7 +35,7 @@ def test_inconclusive_abstract_escalates_to_full_text(monkeypatch):
     # Stage-2 full text: the Introduction (a default section) confirms the claim.
     monkeypatch.setattr(
         fulltext,
-        "fetch_full_text_with_source",
+        "full_text_with_trail",
         lambda *a, **k: fulltext.FullTextResult(
             r"\section{Introduction} The model is fine-tuned on the WebText corpus.",
             "arxiv_eprint",
@@ -102,7 +102,7 @@ def test_does_not_from_abstract_escalates_to_full_text(monkeypatch):
     # does_not is the most consequential verdict; an abstract that doesn't mention the
     # claim is NOT proof the body doesn't support it — escalate before committing.
     monkeypatch.setattr(
-        fulltext, "fetch_full_text_with_source",
+        fulltext, "full_text_with_trail",
         lambda *a, **k: fulltext.FullTextResult(
             r"\section{Introduction} The model is fine-tuned on the WebText corpus.", "arxiv_eprint", "u"),
     )
@@ -120,7 +120,7 @@ def test_every_partial_is_checked_against_the_body(monkeypatch):
     # abstract. Escalating only claims a keyword list took for methods/data/results left
     # a third of one batch's pairs at "partial" with the paper unread.
     monkeypatch.setattr(
-        fulltext, "fetch_full_text_with_source",
+        fulltext, "full_text_with_trail",
         lambda *a, **k: fulltext.FullTextResult(
             r"\section{Results} It reaches 95% accuracy on the benchmark. "
             r"\section{Related} Prior work has explored this direction broadly.", "arxiv_eprint", "u"),
@@ -140,7 +140,7 @@ def test_a_claim_the_full_text_answer_left_out_keeps_its_first_verdict(monkeypat
     from citation_verifier.backends.relevance_judge import _abstain
 
     monkeypatch.setattr(
-        fulltext, "fetch_full_text_with_source",
+        fulltext, "full_text_with_trail",
         lambda *a, **k: fulltext.FullTextResult(r"\section{Results} Something.", "arxiv_eprint", "u"),
     )
 
@@ -158,7 +158,7 @@ def test_a_paper_short_enough_is_judged_whole(monkeypatch):
     from citation_verifier.stages import relevance as R
 
     paper = r"\section{Intro} " + ("Background words here. " * 50) + r"\section{Results} The answer is 42."
-    monkeypatch.setattr(fulltext, "fetch_full_text_with_source",
+    monkeypatch.setattr(fulltext, "full_text_with_trail",
                         lambda *a, **k: fulltext.FullTextResult(paper, "arxiv_eprint", "u"))
     seen = []
 

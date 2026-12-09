@@ -243,3 +243,24 @@ Everything else hangs off those seams — `ingest` · `extract/` · `grounding/`
   to `main`, it's the Discord bot's deployment branch and must stay green
   (`make smoke`). Modules communicate **only** via the frozen schema on disk.
 - Python 3.11+. Secrets only in a gitignored `.env`.
+
+### Retrieval recovery and measured coverage
+
+The retrieval changes and their limits are documented in
+[retrieval coverage and judgment changes](docs/retrieval-coverage.md).
+The check used 39 reference IDs from ten workshop papers. Source access rose
+from 23/39 to 39/39. A separate comparison on unchanged claims also changed
+citation judgments; this is not a paper-revision gain.
+
+Optional `OPENROUTER_API_KEY` enables Parallel and Exa search fallbacks.
+`ELSEVIER_API_KEY`, `SPRINGER_API_KEY` and `WILEY_API_KEY` enable the matching
+publisher routes. Local OCR uses Tesseract or macOS Vision when available.
+Successful text and downloaded PDFs stay under `CITATION_VERIFIER_CACHE`.
+Download errors, document checks and selected page ranges are recorded there.
+
+To run the fixed retrieval cohort after installing the LLM, PDF and sources
+extras, use `python scripts/benchmark_retrieval.py --manifest
+tests/fixtures/retrieval_cohort.json --out /path/outside/repo/run`.
+Use a new output directory. This can incur model/search charges. The script
+runs retrieval only; it does not judge claims. `--no-model-search` disables
+model search in the new code; it does not reproduce the old implementation.

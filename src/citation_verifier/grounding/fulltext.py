@@ -315,7 +315,23 @@ def _extract_tex_from_eprint(data: bytes) -> str:
                 texts.append(("\\documentclass" in body, body))
             if texts:
                 texts.sort(key=lambda t: (not t[0]))  # main file (has documentclass) first
-                return "\n\n".join(b for _, b in texts)
+                combined = "\n\n".join(b for _, b in texts)
+                # Some submissions contain only a TeX shell around the actual PDF.
+                included = re.findall(r"\\includepdf(?:\[[^\]]*\])?\{([^}]+)\}", combined)
+                if included:
+                    extracted = []
+                    for name in included:
+                        candidates = [m for m in tar.getmembers() if m.isfile()
+                                      and m.name.lstrip('./') == name.lstrip('./')
+                                      and m.size <= 50_000_000]
+                        if candidates:
+                            stream = tar.extractfile(candidates[0])
+                            if stream:
+                                text, _, _ = _pdf_text(stream.read())
+                                if text:
+                                    extracted.append(text)
+                    return "\n\n".join(extracted)
+                return combined
     except (tarfile.TarError, OSError, EOFError):
         pass
     try:  # not a tar — maybe a single gzipped .tex
@@ -373,13 +389,28 @@ def full_text_of(resolved: Any) -> str:
     return full_text_with_trail(resolved).text
 
 
-def full_text_with_trail(resolved: Any) -> FullTextResult:
+def full_text_with_trail(resolved: Any, *, search=None) -> FullTextResult:
+    """Reuse this evaluator's prior successful retrieval for the same reference."""
+    import json
+
+    ident = "reference:" + json.dumps({name: getattr(resolved, name, None)
+                                      for name in ("title", "authors", "year", "doi", "arxiv_id")},
+                                     sort_keys=True, ensure_ascii=False)
+    cached = fulltext_cache.read(ident)
+    if cached:
+        return FullTextResult(*cached)
+    result = _retrieve_full_text(resolved, search=search)
+    if result.text:
+        fulltext_cache.write(ident, result.text, result.source, result.url)
+    return result
+
+
+def _retrieve_full_text(resolved: Any, *, search=None) -> FullTextResult:
     """The cited paper's body with its provenance — or, when there is none, why.
 
     arXiv first (HTML, LaTeX e-print, PDF), then the resolved URL (a PDF, or a page that
     links the work's PDF), then the DOI's open-access copy (Unpaywall / OpenAlex /
-    publisher meta tags), then a title search (when a search backend is wired — none is
-    by default). Stopping after the first two silently reduces a whole class of papers to
+    publisher meta tags), then optional publisher APIs and bounded OpenAlex title discovery. Stopping after the first two silently reduces a whole class of papers to
     their abstract: an IEEE or Springer reference resolves to a ``doi.org`` landing page,
     not a PDF, while an open-access copy exists. Every channel is cached on disk and
     fails soft. An empty result's ``tried`` names each channel asked and what it gave.
@@ -388,10 +419,20 @@ def full_text_with_trail(resolved: Any) -> FullTextResult:
 
     tried: list[str] = []
     title = (getattr(resolved, "title", "") or "").strip()
+    from .document_validation import assess_document
+
+    def acceptable(text, source='', url=''):
+        check = assess_document(text, title=title, authors=getattr(resolved, 'authors', None),
+                                source=source, url=url, year=getattr(resolved, 'year', None),
+                                doi=getattr(resolved, 'doi', '') or '')
+        if check.status != 'accepted':
+            tried.append('Document ' + check.status + ': ' + check.reason)
+        return check.status == 'accepted'
+
     arxiv_id = getattr(resolved, "arxiv_id", None)
     if arxiv_id:
         got = fetch_full_text_with_source(arxiv_id)
-        if getattr(got, "text", ""):
+        if getattr(got, "text", "") and acceptable(got.text, got.source, got.url):
             return got
         tried.append(f"arXiv {arxiv_id}: no text could be fetched")
     url = (getattr(resolved, "url", "") or "").strip()
@@ -399,19 +440,52 @@ def full_text_with_trail(resolved: Any) -> FullTextResult:
         report: dict = {}
         got = fetch_full_text_from_url(url, title=title or None, report=report)
         text = got if isinstance(got, str) else (getattr(got, "text", "") or "")
-        if text:
+        if text and acceptable(text, report.get("source", ""), report.get("url") or url):
             return FullTextResult(text, report.get("source") or "resolved_url", report.get("url") or url)
         tried.append(report.get("note") or f"{_host(url)}: nothing could be read")
     doi = (getattr(resolved, "doi", "") or "").strip()
     if doi:
+        from .recovery import legacy_pdf_urls
+
+        for legacy in legacy_pdf_urls(doi):
+            report = {}
+            text = fetch_full_text_from_url(legacy, title=title or None, report=report)
+            if text and _search_document_matches(text, title, getattr(resolved, "authors", None)) and acceptable(text, report.get("source", ""), legacy):
+                return FullTextResult(text, "legacy_publisher" + source_notes(report.get("source")),
+                                      report.get("url") or legacy)
         got = fulltext_by_doi_with_source(doi, title=title or None)
-        if getattr(got, "text", ""):
+        if getattr(got, "text", "") and acceptable(got.text, got.source, got.url):
             return got
         tried += list(getattr(got, "tried", ()) or ()) or [f"DOI {doi}: no open-access copy found"]
-    if title:
-        got = fetch_full_text_via_search_with_source(title, year=getattr(resolved, "year", None))
-        if getattr(got, "text", ""):
+    if doi:
+        from .publisher_fulltext import publisher_fulltext
+
+        got = publisher_fulltext(doi, title=title or None)
+        if got.text and acceptable(got.text, got.source, got.url):
             return got
+        tried.extend(got.tried)
+    if title:
+        got = fetch_full_text_via_search_with_source(
+            title, year=getattr(resolved, "year", None),
+            authors=getattr(resolved, "authors", None),
+        )
+        if getattr(got, "text", "") and acceptable(got.text, got.source, got.url):
+            return got
+        if search is not None:
+            retrieve = getattr(search, "retrieve", None)
+            interactive = retrieve(title, getattr(resolved, "authors", None), getattr(resolved, "year", None)) if callable(retrieve) else None
+            if interactive is not None:
+                if interactive.text and acceptable(interactive.text, interactive.source, interactive.url):
+                    return interactive
+                return FullTextResult("", tried=tuple(tried) + interactive.tried)
+            got = fetch_full_text_via_search_with_source(
+                title, year=getattr(resolved, "year", None),
+                authors=getattr(resolved, "authors", None), search=search,
+                timeout=15,
+            )
+            if got.text and acceptable(got.text, got.source, got.url):
+                return got
+            tried.extend(got.tried)
     if not tried:
         tried.append("no arXiv id, link or DOI to fetch it by")
     return FullTextResult("", tried=tuple(tried))
@@ -472,6 +546,7 @@ def fetch_full_text_from_url(
     title: str | None = None,
     report: dict | None = None,
     _depth: int = 0,
+    _recovery_budget: list[int] | None = None,
 ) -> str:
     """Best-effort full text from a URL: a PDF, or a web page that links the work's PDF.
 
@@ -489,16 +564,25 @@ def fetch_full_text_from_url(
     in a few words — and ``reason``, the innermost cause on its own.
     """
     report = {} if report is None else report
+    _recovery_budget = [2] if _recovery_budget is None else _recovery_budget
     url = (url or "").strip()
     if not url:
         return ""
+    # Repository file pages expose the PDF through their raw-content endpoint.
+    parts = urllib.parse.urlsplit(url)
+    if parts.hostname == "github.com" and "/blob/" in parts.path and parts.path.lower().endswith(".pdf"):
+        url = "https://raw.githubusercontent.com" + parts.path.replace("/blob/", "/", 1)
     keys = [f"url:{url}"] + ([_linked_key(url, title)] if title else [])
     for key in keys:
         hit = fulltext_cache.read(key)
         if hit is not None:
             report.update(url=hit[2] or url, source=hit[1] or "resolved_url")
             return hit[0][:max_chars]
-    data = _http_get_bytes(url, timeout)
+    from .download_log import collect, failure_summary
+
+    with collect() as attempts:
+        data = _http_get_bytes(url, timeout)
+    report.setdefault('download_attempts', []).extend(attempts)
     host = _host(url)
 
     def fail(reason: str, note: str = "") -> str:
@@ -506,13 +590,31 @@ def fetch_full_text_from_url(
         return ""
 
     if not data:
-        return fail(f"{host}: no response")
+        if _recovery_budget[0] and re.search(r"(?i)\.pdf(?:$|[?#])", url):
+            from .recovery import archived_url
+
+            _recovery_budget[0] -= 1
+            snapshot = archived_url(url)
+            if snapshot:
+                return fetch_full_text_from_url(
+                    snapshot, timeout=timeout, max_chars=max_chars, title=title,
+                    report=report, _depth=_depth, _recovery_budget=_recovery_budget,
+                )
+        return fail(f"{host}: {failure_summary(attempts)}")
     if data[:5] == b"%PDF-":
+        fulltext_cache.write_document(url, data)
         text, how, why = _pdf_text(data, title or "")
         text = text[:max_chars]
         if not text:
             return fail(f"{host}: {why or 'no text could be extracted from the PDF'}")
-        source = _labelled("resolved_url", preview=_is_preview(url), scan=how == "scan")
+        source = _labelled("resolved_url", preview=_is_preview(url), scan=how == "scan", ocr=how == "local_ocr")
+        from .document_validation import assess_document
+
+        check = assess_document(text, title=title or '', source=source, url=url)
+        report['document_validation'] = {'status': check.status, 'reason': check.reason, 'limitations': check.limitations}
+        if check.status == 'rejected':
+            return fail(check.reason)
+
         fulltext_cache.write(f"url:{url}", text, source, url)
         report.update(url=url, source=source)
         return text
@@ -523,6 +625,10 @@ def fetch_full_text_from_url(
     page = data[:_MAX_PAGE_BYTES].decode("utf-8", errors="replace")
     here = _host(_page_base(page, url))  # a doi.org link lands on the publisher's page
     links = _pdf_link_candidates(page, url, title)
+    if not links and _depth == 0:
+        from .recovery import listing_links
+
+        links = [(link, False) for link in listing_links(page, url)]
     if not links:
         if _depth:
             return fail(f"{host}: the link returns a web page, not the PDF")
@@ -531,12 +637,13 @@ def fetch_full_text_from_url(
     for link, preview in links:
         sub: dict = {}
         text = fetch_full_text_from_url(
-            link, timeout=timeout, max_chars=max_chars, title=title, report=sub, _depth=_depth + 1
+            link, timeout=timeout, max_chars=max_chars, title=title, report=sub, _depth=_depth + 1,
+            _recovery_budget=_recovery_budget,
         )
         if text and _text_matches_paper(text, title):
             got = sub.get("source") or ""
             source = _labelled(
-                "linked_pdf", preview=preview or PREVIEW_LABEL in got, scan=SCAN_LABEL in got
+                "linked_pdf", preview=preview or PREVIEW_LABEL in got, scan=SCAN_LABEL in got, ocr=LOCAL_OCR_LABEL in got
             )
             fulltext_cache.write(_linked_key(url, title), text, source, sub.get("url") or link)
             report.update(url=sub.get("url") or link, source=source)
@@ -552,21 +659,21 @@ def fetch_full_text_from_url(
     return fail(reason, f"{here} links the work's PDF, but {shown}")
 
 
-def _labelled(channel: str, *, preview: bool = False, scan: bool = False) -> str:
+def _labelled(channel: str, *, preview: bool = False, scan: bool = False, ocr: bool = False) -> str:
     """A full-text source label with what qualifies the text appended."""
-    return channel + (PREVIEW_LABEL if preview else "") + (SCAN_LABEL if scan else "")
+    return channel + (PREVIEW_LABEL if preview else "") + (SCAN_LABEL if scan else "") + (LOCAL_OCR_LABEL if ocr else "")
 
 
 def source_notes(source: str | None) -> str:
     """The labels in a full-text source that qualify its text — a publisher preview, a
     transcription of a scan — or ``""``."""
-    return "".join(label for label in (PREVIEW_LABEL, SCAN_LABEL) if label in (source or ""))
+    return "".join(label for label in (PREVIEW_LABEL, SCAN_LABEL, LOCAL_OCR_LABEL) if label in (source or ""))
 
 
 # A publisher's preview is the work's first page or pages: it is the work, so its text is
 # evidence, but not all of it — what it does not say, the rest of the work may.
 PREVIEW_LABEL = " (publisher preview: first pages only)"
-_PREVIEW_RE = re.compile(r"(?i)\bpreview\b|\bfirst[ -]pages?\b|\bsample[ -]pages?\b|\blook[ -]inside\b")
+_PREVIEW_RE = re.compile(r"(?i)\bpreview\b|\bfirst[ -]pages?\b|\bsample[ -]pages?\b|\blook[ -]inside\b|front[_ -]matter|table[_ -]of[_ -]contents")
 
 
 def _is_preview(url: str, label: str = "") -> bool:
@@ -721,6 +828,7 @@ def _host(url: str) -> str:
 # A PDF whose pages are images has no text layer. Runs that use a model install a reader
 # for it (backends/scan_reader.py); without one, a scan stays unread and says so.
 SCAN_LABEL = " (scan, read by a model)"
+LOCAL_OCR_LABEL = " (local OCR; equations may contain errors)"
 _SCAN_CHARS_PER_PAGE = 100  # less extractable text than this per page: the pages are images
 _SCAN_READER: Any = None
 
@@ -747,11 +855,15 @@ def _pdf_text(data: bytes, title: str = "") -> tuple[str, str, str]:
     """``(text, how, why)`` for PDF bytes: ``how`` is ``"scan"`` when a model read the
     pages; ``why`` says, when there is no text, what stood in the way."""
     text = _pdf_bytes_to_text(data)
-    if not _looks_scanned(data, text):
+    if not _looks_scanned(data, text) and not _damaged_text_layer(text):
         return text, "", ""
+    from .local_ocr import read_scan
+
+    if local := read_scan(data):
+        return local, "local_ocr", ""
     reader = _SCAN_READER
     if reader is None:
-        return "", "", "the PDF is a scan with no text layer, and no model in this run reads scans"
+        return "", "", "the PDF needs OCR (scanned pages or damaged text layer), but no reader succeeded"
     try:
         read = (reader(data, title=title) or "").strip()
     except Exception as exc:  # noqa: BLE001 — fail soft: an unread scan is still an answer
@@ -761,12 +873,31 @@ def _pdf_text(data: bytes, title: str = "") -> tuple[str, str, str]:
     return read, "scan", ""
 
 
+def _damaged_text_layer(text: str) -> bool:
+    """Detect broken font encodings without using the expected title as a hint."""
+    sample = text[:20000]
+    bad = sum((ord(char) < 32 and char not in '\n\r\t\f') or char == '\ufffd'
+              for char in sample)
+    # A few unmapped math symbols are normal. Widespread control characters are not.
+    return bad >= 20 and bad / max(1, len(sample)) >= 0.02
+
+
 def _looks_scanned(data: bytes, text: str) -> bool:
     """True when a PDF's pages are images: no text at all, or (almost) none while most
     pages carry an image. A PDF that does not open is judged by its text alone."""
     chars = len((text or "").strip())
     if not chars:
         return True
+    # A readable cover must not hide scanned body pages in the average.
+    try:
+        import fitz
+
+        with fitz.open(stream=data, filetype='pdf') as doc:
+            if any(page.get_images() and len(page.get_text().strip()) < _SCAN_CHARS_PER_PAGE
+                   for page in doc):
+                return True
+    except Exception:
+        pass
     pages, with_images = _page_stats(data)
     if not pages:
         return False
@@ -808,7 +939,45 @@ def _text_matches_paper(text: str, title: str) -> bool:
         return False
     missing = want - _tokens((text or "")[:6000])
     tol = 1 if len(want) >= 7 else 0  # extraction slack for long titles only
-    return len(missing) <= tol
+    if len(missing) <= tol:
+        return True
+    # Some catalogue chapter titles prepend a dated proceedings/book title.
+    # Accept the chapter only when its complete distinctive title is a heading;
+    # never drop arbitrary subtitles (e.g. "Deep Learning: ...").
+    prefix, sep, chapter = title.partition(":")
+    if sep and re.search(r"\b(?:19|20)\d{2}\b", prefix):
+        words = _tokens(chapter)
+        if len({w for w in words if len(w) > 3}) >= 3:
+            for line in (text or "")[:1500].splitlines():
+                if _tokens(line) == words:
+                    return True
+    return False
+
+
+def _search_document_matches(text: str, title: str, authors: list[str] | None) -> bool:
+    """Search results need a title in the opening, not a citation in the references."""
+    import unicodedata
+
+    def compact(value):
+        return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", value).lower())
+
+    head = re.split(r"(?im)^\s*(?:references|bibliography)\s*$", (text or "")[:6000], maxsplit=1)[0]
+    expected = compact(title)
+    if not expected or expected not in compact(head):
+        return False
+    return not authors or _authors_in_text(head, authors)
+
+
+def _authors_in_text(text: str, authors: list[str]) -> bool:
+    """Require each cited author's surname near the document's opening."""
+    import unicodedata
+
+    def normalized(value):
+        return re.sub(r"[^a-z]", "", unicodedata.normalize("NFKD", value).lower())
+
+    head = normalized((text or "")[:8000])
+    surnames = [normalized(a.split()[-1]) for a in authors if a.split()]
+    return bool(surnames) and all(name and name in head for name in surnames)
 
 
 def _search_query(title: str, year: int | None) -> str:
@@ -817,22 +986,50 @@ def _search_query(title: str, year: int | None) -> str:
     return f"{q} {year}" if year else q
 
 
-def _default_web_search(query: str, *, max_results: int = 5) -> list[str]:
-    """No search engine is wired for full text: ``[]``.
+def _default_web_search(
+    query: str, *, max_results: int = 5, authors: list[str] | None = None
+) -> list[str]:
+    """Bounded title discovery through OpenAlex, without a model or search key.
 
-    The two this used to call are gone — Google's Custom Search JSON API takes no new
-    customers and shuts down on 2027-01-01, and DuckDuckGo's HTML endpoint blocks scripted
-    queries — so the tier returned nothing anyway. Finding a REFERENCE on the web is done
-    by a model with web search (:mod:`citation_verifier.backends.web_search`); pass
-    ``search=`` here to use a search backend for full text.
+    Catalogue locations are candidates only; the fetched document still has to
+    pass the title gate. This also handles resolved books without a DOI.
     """
-    return []
+    from .oa_fulltext import _http_get_json
+
+    match = re.search(r'"([^"\n]+)"', query)
+    if not match:
+        return []
+    title = match.group(1)
+    params = urllib.parse.urlencode({"search": title, "per-page": 5})
+    data = _http_get_json("https://api.openalex.org/works?" + params, timeout=15)
+    urls = []
+    for work in data.get("results", []):
+        if not _text_matches_paper(work.get("title") or "", title):
+            continue
+        if authors:
+            names = " ".join(a.get("author", {}).get("display_name", "")
+                             for a in work.get("authorships", []))
+            normalized = re.sub(r"[^a-z]", "", names.lower())
+            surnames = [re.sub(r"[^a-z]", "", a.split()[-1].lower()) for a in authors if a.split()]
+            if not surnames or any(not name or name not in normalized for name in surnames):
+                continue
+        locations = [work.get("best_oa_location"), *(work.get("locations") or [])]
+        for loc in locations:
+            if not isinstance(loc, dict):
+                continue
+            for url in (loc.get("pdf_url"), loc.get("landing_page_url")):
+                if (isinstance(url, str) and url.startswith(("https://", "http://"))
+                        and url not in urls):
+                    urls.append(url)
+    return urls[:max_results]
+
 
 
 def fetch_full_text_via_search_with_source(
     title: str | None,
     *,
     year: int | None = None,
+    authors: list[str] | None = None,
     search=None,
     timeout: int = 30,
     max_chars: int = 200_000,
@@ -844,8 +1041,8 @@ def fetch_full_text_via_search_with_source(
     For off-arXiv papers with no fetchable ``openAccessPdf`` (e.g. CEUR / OpenAI
     tech reports), search the web for a downloadable PDF, fetch each hit, and return
     the first whose text passes :func:`_text_matches_paper` — the title-namesake
-    gate. ``search`` is injectable (default: :func:`_default_web_search`, which has no
-    engine and returns nothing) for tests and alternate backends. Network + fail-soft:
+    gate. The default searches OpenAlex locations and checks catalogue authors when
+    supplied. ``search`` is injectable for tests and alternate backends. Network + fail-soft:
     empty for a too-short title, no hit, or ANY error.
     """
     title = (title or "").strip()
@@ -853,14 +1050,52 @@ def fetch_full_text_via_search_with_source(
         return FullTextResult("")
     search = search or _default_web_search
     try:
-        urls = search(_search_query(title, year), max_results=max_results)
-    except Exception:  # noqa: BLE001 — fail soft
-        return FullTextResult("")
+        options = {"max_results": max_results}
+        if search is _default_web_search:
+            options["authors"] = authors
+        query = _search_query(title, year)
+        if search is not _default_web_search and authors:
+            query += " Authors: " + "; ".join(authors)
+        urls = search(query, **options)
+    except Exception as exc:  # noqa: BLE001 — fail soft
+        return FullTextResult("", tried=(f"full-text search failed ({type(exc).__name__})",))
+    notes = []
+    partial = None
     for url in (urls or [])[:max_results]:
-        text = fetch_full_text_from_url(url, timeout=timeout, max_chars=max_chars)
-        if text and _text_matches_paper(text, title):
-            return FullTextResult(text, "web_search", url)
-    return FullTextResult("")
+        report: dict = {}
+        text = fetch_full_text_from_url(
+            url, timeout=timeout, max_chars=max_chars, title=title, report=report
+        )
+        matches = (_search_document_matches(text, title, authors) if search is not _default_web_search
+                   else _text_matches_paper(text, title) and (not authors or _authors_in_text(text, authors)))
+        from .document_validation import assess_document
+
+        check = assess_document(text, title=title, authors=authors,
+                                source=report.get('source', ''), url=url, year=year)
+        if text and matches and check.status == 'accepted':
+            channel = "openalex_title_search" if search is _default_web_search else "web_search"
+            got = FullTextResult(text, channel + source_notes(report.get("source")),
+                                 report.get("url") or url)
+            if PREVIEW_LABEL in got.source:
+                partial = partial or got
+                continue
+            return got
+        notes.append(report.get("note") or f"{_host(url)}: {check.reason}")
+    retry = getattr(search, "retry", None)
+    if callable(retry):
+        def retry_search(query, *, max_results):
+            return retry(query, notes, max_results=max_results)
+
+        retried = fetch_full_text_via_search_with_source(
+            title, year=year, authors=authors, search=retry_search,
+            timeout=timeout, max_chars=max_chars, max_results=max_results,
+        )
+        if retried.text and PREVIEW_LABEL not in retried.source:
+            return retried
+        if not partial and retried.text:
+            partial = retried
+        notes.extend(retried.tried)
+    return partial or FullTextResult("", tried=tuple(notes) or ("full-text search returned no usable locations",))
 
 
 def fetch_full_text_via_search(
@@ -913,12 +1148,41 @@ def _pdf_bytes_to_text(data: bytes) -> str:
 
 
 def _http_get_bytes(url: str, timeout: int) -> bytes:
-    """GET raw bytes with a UA header; ``b""`` on any error (network is optional)."""
+    """Bounded transport recovery; every attempt is logged, failures stay empty."""
+    import time
+    from .recovery import pdf_transport_fallback, transient_retry_delay
+
+    data, error = _http_get_bytes_once(url, timeout)
+    # Legacy HTTP records may now require TLS; never downgrade HTTPS.
+    if error is not None and url.startswith("http://"):
+        url = "https://" + url[len("http://"):]
+        data, error = _http_get_bytes_once(url, timeout)
+    delay = transient_retry_delay(error)
+    if delay is not None:
+        time.sleep(delay)
+        data, error = _http_get_bytes_once(url, timeout)
+    is_pdf_url = urllib.parse.urlsplit(url).path.lower().endswith(".pdf")
+    code = getattr(error, 'code', None)
+    # Missing files are not transport problems. All transports retain TLS checks.
+    if is_pdf_url and not data.startswith(b"%PDF-") and code not in {404, 410, 429}:
+        data = pdf_transport_fallback(url, timeout=timeout) or data
+    return data
+
+
+def _http_get_bytes_once(url: str, timeout: int) -> tuple[bytes, Exception | None]:
     import urllib.request
+    import time
+    from .download_log import record
 
     req = urllib.request.Request(url, headers={"User-Agent": "citation-verifier/0.1"})
+    started = time.monotonic()
+    response = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — arXiv https
-            return resp.read()
-    except Exception:  # noqa: BLE001 — fail soft (offline / 404 / timeout)
-        return b""
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            response = resp
+            data = resp.read()
+            record(url, 'urllib', started, response=resp, size=len(data))
+            return data, None
+    except Exception as exc:  # noqa: BLE001 — fail soft, preserve the actual cause
+        record(url, 'urllib', started, response=response, error=exc)
+        return b"", exc

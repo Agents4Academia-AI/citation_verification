@@ -457,7 +457,8 @@ class LLMRelevanceJudge:
             if key in self._ft_cache:
                 return self._ft_cache[key].text
         try:
-            got = full_text_with_trail(resolved)
+            search = getattr(self, "fulltext_searcher", None)
+            got = full_text_with_trail(resolved, search=search) if search else full_text_with_trail(resolved)
         except Exception as exc:  # noqa: BLE001 — fail soft: the abstract still stands
             got = FullTextResult("", tried=(f"fetching failed ({type(exc).__name__})",))
         with self._lock:

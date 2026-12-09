@@ -289,7 +289,9 @@ def _pdf_head_text(data: bytes) -> str:
         import fitz  # noqa: PLC0415 — optional
 
         with fitz.open(stream=data, filetype="pdf") as doc:
-            return " ".join(doc[i].get_text() for i in range(min(2, len(doc))))
+            text = " ".join(doc[i].get_text() for i in range(min(2, len(doc))))
+            if len(text.strip()) >= 40:
+                return text
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -298,9 +300,14 @@ def _pdf_head_text(data: bytes) -> str:
         from pypdf import PdfReader  # noqa: PLC0415 — optional
 
         reader = PdfReader(io.BytesIO(data))
-        return " ".join((reader.pages[i].extract_text() or "") for i in range(min(2, len(reader.pages))))
+        text = " ".join((reader.pages[i].extract_text() or "") for i in range(min(2, len(reader.pages))))
+        if len(text.strip()) >= 40:
+            return text
     except Exception:  # noqa: BLE001
-        return ""
+        pass
+    from .local_ocr import read_scan
+
+    return read_scan(data, max_pages=2)
 
 
 _META_RE = re.compile(r"<meta\s+[^>]*?(?:name|property)\s*=\s*[\"']([^\"']+)[\"'][^>]*?content\s*=\s*[\"']([^\"']*)[\"']", re.I)

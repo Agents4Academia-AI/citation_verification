@@ -416,15 +416,31 @@ def _escalate_to_full_text(
         ftr = fulltext_cache[key]
         if not ftr:
             continue
+        from ..grounding.targeted_pdf import evidence_for_claim
+
+        targeted = evidence_for_claim(ftr.url, rec.claim.text)
         sections = split_sections(ftr.text)
-        if len(ftr.text) <= _WHOLE_PAPER_CHARS:
+        if targeted is not None:
+            if not targeted['text']:
+                verdicts[pos] = RelevanceVerdict(
+                    SupportsClaim.INCONCLUSIVE,
+                    justification='Relevant pages could not be extracted: ' + targeted['reason'],
+                )
+                continue
+            heading = 'selected PDF pages ' + ', '.join(map(str, targeted['pages']))
+            chunks = [(heading, targeted['text'])]
+            evidence = ('[Selected passages from the cited work, NOT complete text. '
+                        'Omitted pages were not examined for this claim; absence from these '
+                        'passages is not evidence of absence from the work.]\n'
+                        + targeted['reason'] + '\n' + targeted['text'])
+        elif len(ftr.text) <= _WHOLE_PAPER_CHARS:
             chunks = select_evidence_chunks(rec.claim.text, sections, k=1)  # for the label
             # A publisher's preview is the first pages: called the complete text, what it
             # does not say would read as what the work does not say.
             head = (
                 "[the first pages of the cited work only — a publisher preview; the rest "
                 "of the work was not available]"
-                if PREVIEW_LABEL in (ftr.source or "")
+                if PREVIEW_LABEL in (ftr.source or "") or 'were not read]' in ftr.text
                 else "[complete text of the cited paper]"
             )
             evidence = f"{head}\n{ftr.text}"

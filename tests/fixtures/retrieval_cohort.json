@@ -1,0 +1,577 @@
+[
+  {
+    "reference_id": "abbasi2022sparsityah",
+    "metadata": {
+      "title": "Sparsity and Heterogeneous Dropout for Continual Learning in the Null Space of Neural Activations",
+      "authors": [
+        "Ali Abbasi",
+        "Parsa Nooralinejad",
+        "V. Braverman",
+        "H. Pirsiavash",
+        "Soheil Kolouri"
+      ],
+      "year": 2022,
+      "doi": "10.48550/arxiv.2203.06514",
+      "arxiv_id": "2203.06514",
+      "url": "http://arxiv.org/pdf/2203.06514"
+    }
+  },
+  {
+    "reference_id": "angelopoulos2023conformalpc",
+    "metadata": {
+      "title": "Conformal PID Control for Time Series Prediction",
+      "authors": [
+        "Anastasios Nikolas Angelopoulos",
+        "E. Cand\u00e8s",
+        "R. Tibshirani"
+      ],
+      "year": 2023,
+      "doi": "10.48550/arxiv.2307.16895",
+      "arxiv_id": "2307.16895",
+      "url": "https://arxiv.org/pdf/2307.16895"
+    }
+  },
+  {
+    "reference_id": "audibert2007tuning",
+    "metadata": {
+      "title": "Tuning Bandit Algorithms in Stochastic Environments",
+      "authors": [
+        "Jean-Yves Audibert",
+        "R. Munos",
+        "Csaba Szepesvari"
+      ],
+      "year": 2007,
+      "doi": "10.1007/978-3-540-75225-7_15",
+      "arxiv_id": null,
+      "url": "https://inria.hal.science/inria-00203487"
+    }
+  },
+  {
+    "reference_id": "berk2013validpi",
+    "metadata": {
+      "title": "Valid post-selection inference",
+      "authors": [
+        "R. Berk",
+        "L. Brown",
+        "A. Buja",
+        "Kai Zhang",
+        "Linda H. Zhao"
+      ],
+      "year": 2013,
+      "doi": "10.1214/12-aos1077",
+      "arxiv_id": "1306.1059",
+      "url": "https://projecteuclid.org/journals/annals-of-statistics/volume-41/issue-2/Valid-post-selection-inference/10.1214/12-AOS1077.pdf"
+    }
+  },
+  {
+    "reference_id": "bhatnagar2023improvedoc",
+    "metadata": {
+      "title": "Improved Online Conformal Prediction via Strongly Adaptive Online Learning",
+      "authors": [
+        "Aadyot Bhatnagar",
+        "Haiquan Wang",
+        "Caiming Xiong",
+        "Yu Bai"
+      ],
+      "year": 2023,
+      "doi": "10.48550/arxiv.2302.07869",
+      "arxiv_id": "2302.07869",
+      "url": "http://arxiv.org/pdf/2302.07869"
+    }
+  },
+  {
+    "reference_id": "blum2005fromet",
+    "metadata": {
+      "title": "From External to Internal Regret",
+      "authors": [
+        "A. Blum",
+        "Y. Mansour"
+      ],
+      "year": 2005,
+      "doi": "10.5555/1314498.1314543",
+      "arxiv_id": null,
+      "url": "https://www.semanticscholar.org/paper/5f2f2c848397b4619eeaf61b649881f4df88cb9b"
+    }
+  },
+  {
+    "reference_id": "boucheron2013concentration",
+    "metadata": {
+      "title": "Concentration Inequalities: A Nonasymptotic Theory of Independence",
+      "authors": [
+        "St\u00e9phane Boucheron",
+        "G\u00e1bor Lugosi",
+        "Pascal Massart"
+      ],
+      "year": 2013,
+      "doi": "10.1093/acprof:oso/9780199535255.001.0001",
+      "arxiv_id": null,
+      "url": "https://doi.org/10.1093/acprof:oso/9780199535255.001.0001"
+    }
+  },
+  {
+    "reference_id": "brocker2009reliabilitysa",
+    "metadata": {
+      "title": "Reliability, sufficiency, and the decomposition of proper scores",
+      "authors": [
+        "J. Br\u00f6cker"
+      ],
+      "year": 2008,
+      "doi": "10.1002/qj.456",
+      "arxiv_id": "0806.0813",
+      "url": "https://arxiv.org/pdf/0806.0813"
+    }
+  },
+  {
+    "reference_id": "cerou2011nonasymptotic",
+    "metadata": {
+      "title": "A nonasymptotic theorem for unnormalized Feynman-Kac particle models",
+      "authors": [
+        "F. C\u00e9rou",
+        "P. Del Moral",
+        "A. Guyader"
+      ],
+      "year": 2011,
+      "doi": "10.1214/10-aihp358",
+      "arxiv_id": null,
+      "url": "https://projecteuclid.org/journals/annales-de-linstitut-henri-poincare-probabilites-et-statistiques/volume-47/issue-3/A-nonasymptotic-theorem-for-unnormalized-FeynmanKac-particle-models/10.1214/10-AIHP358.pdf"
+    }
+  },
+  {
+    "reference_id": "chatterjee2018sample",
+    "metadata": {
+      "title": "The sample size required in importance sampling",
+      "authors": [
+        "Sourav Chatterjee",
+        "Persi W. Diaconis"
+      ],
+      "year": 2018,
+      "doi": "10.1214/17-aap1326",
+      "arxiv_id": "1511.01437",
+      "url": "https://doi.org/10.1214/17-aap1326"
+    }
+  },
+  {
+    "reference_id": "dietterich1998approximate",
+    "metadata": {
+      "title": "Approximate Statistical Tests for Comparing Supervised Classification Learning Algorithms",
+      "authors": [
+        "Thomas G. Dietterich"
+      ],
+      "year": 1998,
+      "doi": "10.1162/089976698300017197",
+      "arxiv_id": null,
+      "url": "https://doi.org/10.1162/089976698300017197"
+    }
+  },
+  {
+    "reference_id": "elvira2018rethinkingte",
+    "metadata": {
+      "title": "Rethinking the Effective Sample Size",
+      "authors": [
+        "V. Elvira",
+        "L. Martino",
+        "C. Robert"
+      ],
+      "year": 2018,
+      "doi": "10.1111/insr.12500",
+      "arxiv_id": "1809.04129",
+      "url": "https://www.research.ed.ac.uk/en/publications/a896c8c2-736e-45a7-9c5f-9b24aa2179bd"
+    }
+  },
+  {
+    "reference_id": "elvira2022rethinking",
+    "metadata": {
+      "title": "Rethinking the Effective Sample Size",
+      "authors": [
+        "V\u0301\u0131ctor Elvira",
+        "Luca Martino",
+        "Christian P. Robert"
+      ],
+      "year": 2022,
+      "doi": "10.1111/insr.12500",
+      "arxiv_id": "1809.04129",
+      "url": "https://doi.org/10.1111/insr.12500"
+    }
+  },
+  {
+    "reference_id": "foster1997calibratedla",
+    "metadata": {
+      "title": "Calibrated Learning and Correlated Equilibrium",
+      "authors": [
+        "Dean Phillips Foster",
+        "R. Vohra"
+      ],
+      "year": 1997,
+      "doi": "10.1006/game.1997.0595",
+      "arxiv_id": null,
+      "url": "https://doi.org/10.1006/game.1997.0595"
+    }
+  },
+  {
+    "reference_id": "gibbs2021adaptiveci",
+    "metadata": {
+      "title": "Adaptive Conformal Inference Under Distribution Shift",
+      "authors": [
+        "Isaac Gibbs",
+        "E. Cand\u00e8s"
+      ],
+      "year": 2021,
+      "doi": "10.48550/arxiv.2106.00170",
+      "arxiv_id": "2106.00170",
+      "url": "https://arxiv.org/pdf/2106.00170"
+    }
+  },
+  {
+    "reference_id": "gibbs2022conformalif",
+    "metadata": {
+      "title": "Conformal Inference for Online Prediction with Arbitrary Distribution Shifts",
+      "authors": [
+        "Isaac Gibbs",
+        "E. Cand\u00e8s"
+      ],
+      "year": 2022,
+      "doi": "10.48550/arxiv.2208.08401",
+      "arxiv_id": "2208.08401",
+      "url": "http://arxiv.org/pdf/2208.08401"
+    }
+  },
+  {
+    "reference_id": "gneiting2007strictlyps",
+    "metadata": {
+      "title": "Strictly Proper Scoring Rules, Prediction, and Estimation",
+      "authors": [
+        "T. Gneiting",
+        "A. Raftery"
+      ],
+      "year": 2007,
+      "doi": "10.1198/016214506000001437",
+      "arxiv_id": null,
+      "url": "http://www.stat.washington.edu/people/raftery/Research/PDF/Gneiting2007jasa.pdf"
+    }
+  },
+  {
+    "reference_id": "goodfellow2016deep",
+    "metadata": {
+      "title": "Deep Learning",
+      "authors": [
+        "Ian Goodfellow",
+        "Yoshua Bengio",
+        "Aaron C. Courville"
+      ],
+      "year": 2016,
+      "doi": null,
+      "arxiv_id": null,
+      "url": "https://dl.acm.org/citation.cfm?id=3086952"
+    }
+  },
+  {
+    "reference_id": "guo2017onco",
+    "metadata": {
+      "title": "On Calibration of Modern Neural Networks",
+      "authors": [
+        "Chuan Guo",
+        "Geoff Pleiss",
+        "Yu Sun",
+        "Kilian Q. Weinberger"
+      ],
+      "year": 2017,
+      "doi": "10.48550/arxiv.1706.04599",
+      "arxiv_id": "1706.04599",
+      "url": "http://arxiv.org/pdf/1706.04599"
+    }
+  },
+  {
+    "reference_id": "hoeffding1963probabilityif",
+    "metadata": {
+      "title": "Probability Inequalities for Sums of Bounded Random Variables",
+      "authors": [
+        "Wassily Hoeffding"
+      ],
+      "year": 1963,
+      "doi": "10.1080/01621459.1963.10500830",
+      "arxiv_id": null,
+      "url": "https://doi.org/10.1080/01621459.1963.10500830"
+    }
+  },
+  {
+    "reference_id": "hu2024calibrationef",
+    "metadata": {
+      "title": "Calibration Error for Decision Making",
+      "authors": [
+        "Lunjia Hu",
+        "Yi-Fan Wu"
+      ],
+      "year": 2024,
+      "doi": null,
+      "arxiv_id": "2404.13503",
+      "url": "https://www.semanticscholar.org/paper/869052365d2b988c894daf9491535118f07c8879"
+    }
+  },
+  {
+    "reference_id": "kong1992note",
+    "metadata": {
+      "title": "A note on importance sampling using standardized weights",
+      "authors": [
+        "Kong, Augustine"
+      ],
+      "year": 1992,
+      "doi": null,
+      "arxiv_id": null,
+      "url": null
+    }
+  },
+  {
+    "reference_id": "kong1994sequentialia",
+    "metadata": {
+      "title": "Sequential Imputations and Bayesian Missing Data Problems",
+      "authors": [
+        "A. Kong",
+        "Jun S. Liu",
+        "W. Wong"
+      ],
+      "year": 1994,
+      "doi": "10.1080/01621459.1994.10476469",
+      "arxiv_id": null,
+      "url": "https://www.semanticscholar.org/paper/14883689d4972608acdc486999f4f3c445ea635e"
+    }
+  },
+  {
+    "reference_id": "lade2026biascorrectedac",
+    "metadata": {
+      "title": "Bias-Corrected Adaptive Conformal Inference for Multi-Horizon Time Series Forecasting",
+      "authors": [
+        "A. Lade",
+        "J. SaiKrishna",
+        "I. Kumar"
+      ],
+      "year": 2026,
+      "doi": "10.48550/arxiv.2604.13253",
+      "arxiv_id": "2604.13253",
+      "url": "https://www.semanticscholar.org/paper/6f2993b28ddd73ff9fd593fe0a1977157b61f821"
+    }
+  },
+  {
+    "reference_id": "liu1995blinddv",
+    "metadata": {
+      "title": "Blind Deconvolution via Sequential Imputations",
+      "authors": [
+        "Jun S. Liu",
+        "Rong Chen"
+      ],
+      "year": 1995,
+      "doi": "10.1080/01621459.1995.10476549",
+      "arxiv_id": null,
+      "url": "https://www.semanticscholar.org/paper/d96acd026399c2dd900be30cff03a128254bfb05"
+    }
+  },
+  {
+    "reference_id": "martino2017effective",
+    "metadata": {
+      "title": "Effective sample size for importance sampling based on discrepancy measures",
+      "authors": [
+        "Luca Martino",
+        "V. Elvira",
+        "F. Louzada"
+      ],
+      "year": 2016,
+      "doi": "10.1016/j.sigpro.2016.08.025",
+      "arxiv_id": "1602.03572",
+      "url": "https://arxiv.org/pdf/1602.03572"
+    }
+  },
+  {
+    "reference_id": "maurer2009empiricalbb",
+    "metadata": {
+      "title": "Empirical Bernstein Bounds and Sample Variance Penalization",
+      "authors": [
+        "Andreas Maurer",
+        "Massimiliano Pontil"
+      ],
+      "year": 2009,
+      "doi": null,
+      "arxiv_id": "0907.3740v1",
+      "url": "http://arxiv.org/abs/0907.3740v1"
+    }
+  },
+  {
+    "reference_id": "mcdiarmid1989bounded",
+    "metadata": {
+      "title": "Surveys in Combinatorics, 1989: On the method of bounded differences",
+      "authors": [
+        "C. McDiarmid"
+      ],
+      "year": 1989,
+      "doi": "10.1017/cbo9781107359949.008",
+      "arxiv_id": null,
+      "url": "https://www.semanticscholar.org/paper/6bbb79cc026ecca4264d95c4551fc58205b09533"
+    }
+  },
+  {
+    "reference_id": "mcnemar1947noteot",
+    "metadata": {
+      "title": "Note on the sampling error of the difference between correlated proportions or percentages",
+      "authors": [
+        "Q. Mcnemar"
+      ],
+      "year": 1947,
+      "doi": "10.1007/bf02295996",
+      "arxiv_id": null,
+      "url": "https://www.semanticscholar.org/paper/cdb48a96036b8cd2367eea596cff2db828305150"
+    }
+  },
+  {
+    "reference_id": "minderer2021revisitingtc",
+    "metadata": {
+      "title": "Revisiting the Calibration of Modern Neural Networks",
+      "authors": [
+        "M. Minderer",
+        "J. Djolonga",
+        "R. Romijnders",
+        "F. Hubis",
+        "Xiao-Hua Zhai",
+        "N. Houlsby",
+        "Dustin Tran",
+        "M. Lu\u010di\u0107"
+      ],
+      "year": 2021,
+      "doi": "10.48550/arxiv.2106.07998",
+      "arxiv_id": "2106.07998",
+      "url": "http://arxiv.org/pdf/2106.07998"
+    }
+  },
+  {
+    "reference_id": "mousavi2026beyondes",
+    "metadata": {
+      "title": "Beyond Effective Sample Size: Effective Number of Proposals for Adaptive Importance Sampling",
+      "authors": [
+        "Ali Mousavi",
+        "V\u0301\u0131ctor Elvira"
+      ],
+      "year": 2026,
+      "doi": "10.48550/arxiv.2608.15154",
+      "arxiv_id": "arxiv.2608.15154",
+      "url": "https://doi.org/10.48550/arxiv.2608.15154"
+    }
+  },
+  {
+    "reference_id": "nakkiran2019deepdd",
+    "metadata": {
+      "title": "Deep double descent: where bigger models and more data hurt",
+      "authors": [
+        "Preetum Nakkiran",
+        "Gal Kaplun",
+        "Yamini Bansal",
+        "Tristan Yang",
+        "Boaz Barak",
+        "I. Sutskever"
+      ],
+      "year": 2019,
+      "doi": "10.1088/1742-5468/ac3a74",
+      "arxiv_id": "1912.02292",
+      "url": "https://iopscience.iop.org/article/10.1088/1742-5468/ac3a74/pdf"
+    }
+  },
+  {
+    "reference_id": "none",
+    "metadata": {
+      "title": "No Unbiased Estimator of the Variance of K-Fold Cross-Validation",
+      "authors": [
+        "Yoshua Bengio",
+        "Yves Grandvalet"
+      ],
+      "year": 2003,
+      "doi": null,
+      "arxiv_id": null,
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2003/hash/e82c4b19b8151ddc25d4d93baf7b908f-Abstract.html"
+    }
+  },
+  {
+    "reference_id": "oancea2026dynamicrc",
+    "metadata": {
+      "title": "Dynamic Regime-Aware Conformal Calibration for Reliable Economic Forecast Intervals under Multiple Distribution Shifts",
+      "authors": [
+        "B. Oancea"
+      ],
+      "year": 2026,
+      "doi": "10.48550/arxiv.2608.17079",
+      "arxiv_id": "2608.17079",
+      "url": "https://www.semanticscholar.org/paper/db3a9e0eec13be9d56f7da5659eeead4314be2cf"
+    }
+  },
+  {
+    "reference_id": "platt1999probabilisticof",
+    "metadata": {
+      "title": "Probabilistic Outputs for Support vector Machines and Comparisons to Regularized Likelihood Methods",
+      "authors": [
+        "John C. Platt"
+      ],
+      "year": 1999,
+      "doi": null,
+      "arxiv_id": null,
+      "url": "https://ci.nii.ac.jp/naid/10020681199"
+    }
+  },
+  {
+    "reference_id": "schulz-kumpel2024constructingci",
+    "metadata": {
+      "title": "Constructing Confidence Intervals for 'the' Generalization Error - a Comprehensive Benchmark Study",
+      "authors": [
+        "Hannah Schulz-K\u00fcmpel",
+        "Sebastian Fischer",
+        "T. Nagler",
+        "A. Boulesteix",
+        "Bernd Bischl",
+        "Roman Hornung"
+      ],
+      "year": 2024,
+      "doi": "10.48550/arxiv.2409.18836",
+      "arxiv_id": "2409.18836",
+      "url": "https://www.semanticscholar.org/paper/e11f5cadf7fb327eab645b2cf4e8817921a215a0"
+    }
+  },
+  {
+    "reference_id": "you2026heatkernelep",
+    "metadata": {
+      "title": "Heat-Kernel Entropy Profiles and Geometric Effective Sample Size for Weighted Measures on Manifolds",
+      "authors": [
+        "Kisung You",
+        "Boram Cho"
+      ],
+      "year": 2026,
+      "doi": "10.48550/arxiv.2607.06696",
+      "arxiv_id": "2607.06696",
+      "url": "https://www.semanticscholar.org/paper/493fd7f5a1a79f94f4deadb8a157f9d47891333b"
+    }
+  },
+  {
+    "reference_id": "zadrozny2002transformingcs",
+    "metadata": {
+      "title": "Transforming classifier scores into accurate multiclass probability estimates",
+      "authors": [
+        "B. Zadrozny",
+        "C. Elkan"
+      ],
+      "year": 2002,
+      "doi": "10.1145/775047.775151",
+      "arxiv_id": null,
+      "url": "https://www.semanticscholar.org/paper/04e10f745a7267453788a22f5150b5a32b2b3951"
+    }
+  },
+  {
+    "reference_id": "zhao2021calibratingpt",
+    "metadata": {
+      "title": "Calibrating Predictions to Decisions: A Novel Approach to Multi-Class Calibration",
+      "authors": [
+        "Sheng-Jia Zhao",
+        "Michael P. Kim",
+        "Roshni Sahoo",
+        "Tengyu Ma",
+        "Stefano Ermon"
+      ],
+      "year": 2021,
+      "doi": "10.48550/arxiv.2107.05719",
+      "arxiv_id": "2107.05719",
+      "url": "http://arxiv.org/pdf/2107.05719"
+    }
+  }
+]

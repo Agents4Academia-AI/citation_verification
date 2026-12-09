@@ -11,9 +11,8 @@ Adapted from /home/yyq/prior (author: **Klara Kaleb**) — specifically her
       - ``OPENALEX_API_KEY``   (OpenAlex; also enables the polite pool)
       - ``UNPAYWALL_EMAIL``    (Unpaywall requires a contact email)
       - ``CONTACT_EMAIL``      (polite User-Agent / OpenAlex ``mailto`` fallback)
-    Klara's original also wires Elsevier / Springer / Wiley TDM keys, EZproxy
-    institutional cookies, and a Playwright browser path; those are left out here
-    (they need per-publisher credentials / a browser) — see her module to add them.
+    Optional Elsevier / Springer / Wiley API routes live in publisher_fulltext.py.
+    Institutional cookies and browser automation remain out of scope.
 
 This module only RESOLVES open-access locations; PDF byte→text extraction reuses
 :func:`citation_verifier.grounding.fulltext.fetch_full_text_from_url` (which
@@ -59,12 +58,21 @@ def _user_agent() -> str:
 
 def _http_get_text(url: str, timeout: int = _TIMEOUT) -> str:
     """GET text (follows redirects); ``""`` on any error. Network is optional."""
+    import time
+    from .download_log import record
+
+    started = time.monotonic()
+    response = None
     req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            response = resp
             charset = resp.headers.get_content_charset() or "utf-8"
-            return resp.read().decode(charset, errors="replace")
-    except Exception:  # noqa: BLE001 — fail soft
+            data = resp.read()
+            record(url, 'urllib_text', started, response=resp, size=len(data))
+            return data.decode(charset, errors="replace")
+    except Exception as exc:  # noqa: BLE001 — fail soft
+        record(url, 'urllib_text', started, response=response, error=exc)
         return ""
 
 
@@ -197,10 +205,14 @@ def _openalex_pdf_url(doi: str, timeout: int) -> list[str]:
     qs = ("?" + urllib.parse.urlencode(params)) if params else ""
     data = _http_get_json(f"https://api.openalex.org/works/doi:{doi}{qs}", timeout)
     out = []
-    for loc in (data.get("best_oa_location"), data.get("primary_location")):
-        if loc and loc.get("pdf_url"):
-            out.append(loc["pdf_url"])
-    return out
+    locations = [data.get("best_oa_location"), data.get("primary_location"), *(data.get("locations") or [])]
+    for loc in locations:
+        if not isinstance(loc, dict):
+            continue
+        for url in (loc.get("pdf_url"), loc.get("landing_page_url")):
+            if isinstance(url, str) and url.startswith(("https://", "http://")) and url not in out:
+                out.append(url)
+    return out[:10]
 
 
 def _meta_pdf_url(doi: str, timeout: int) -> list[str]:

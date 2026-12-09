@@ -24,7 +24,7 @@ from ..diskcache import key_for, namespace_dir, read_json, write_json
 
 __all__ = ["cache_dir", "clear", "read", "write"]
 
-_VERSION = "v2"  # bump when the parsing that produces the text changes materially
+_VERSION = "v6"  # bump when the parsing that produces the text changes materially
 
 
 def cache_dir() -> Path | None:
@@ -60,3 +60,39 @@ def write(ident: str, text: str, source: str = "", url: str = "") -> None:
 def clear() -> int:
     """Delete every entry; returns how many were removed."""
     return _clear(cache_dir())
+
+
+def write_document(url: str, data: bytes) -> None:
+    """Retain downloaded PDF bytes and a hash, within the evaluator cache only."""
+    import hashlib
+
+    root = cache_dir()
+    if root is None or not data.startswith(b"%PDF-"):
+        return
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        path = root / (digest + ".pdf")
+        if not path.exists():
+            path.write_bytes(data)
+        write_json(root, _key("document:" + url), {"url": url, "sha256": digest,
+                                                 "file": path.name})
+    except OSError:
+        pass
+
+
+def read_document(url: str) -> bytes:
+    """Read only the PDF saved for this source URL, verifying its content hash."""
+    import hashlib
+
+    root = cache_dir()
+    metadata = read_json(root, _key('document:' + url))
+    if root is None or not isinstance(metadata, dict):
+        return b''
+    digest = metadata.get('sha256', '')
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+        return b''
+    try:
+        data = (root / (digest + '.pdf')).read_bytes()
+        return data if hashlib.sha256(data).hexdigest() == digest else b''
+    except OSError:
+        return b''
