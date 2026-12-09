@@ -483,14 +483,28 @@ class LLMRelevanceJudge:
         )
         # Output is one verdict per CLAIM, so size the cap by total claims in the chunk.
         n_claims = sum(len(grp["members"]) for _ck, grp in chunk)
-        if self.mode == "messages":
-            text = self._run_messages(_GROUP_SYSTEM, user, _max_output_tokens(n_claims))
-        else:
-            import claude_agent_sdk as sdk
+        from .judge_audit import JudgeAudit
 
-            apply_auth(self.settings)  # API key if configured, else the subscription
-            text = asyncio.run(self._run_query(sdk, _GROUP_SYSTEM, user))
-        return _parse_group_verdicts(text)
+        audit = JudgeAudit(_setting(self.settings, "judge_audit_dir", None), {
+            "model": self.model, "transport": self.mode, "system": _GROUP_SYSTEM,
+            "user": user, "max_tokens": _max_output_tokens(n_claims) if self.mode == "messages" else None,
+            "evidence": JudgeAudit.evidence_hashes(payload),
+            "scope": "Exact application prompts; excludes SDK-added instructions and credentials.",
+        })
+        try:
+            if self.mode == "messages":
+                text = self._run_messages(_GROUP_SYSTEM, user, _max_output_tokens(n_claims))
+            else:
+                import claude_agent_sdk as sdk
+
+                apply_auth(self.settings)  # API key if configured, else the subscription
+                text = asyncio.run(self._run_query(sdk, _GROUP_SYSTEM, user))
+            audit.write("response.json", {"text": text})
+            return _parse_group_verdicts(text)
+        except Exception as exc:
+            # Exception messages can contain provider headers or credentials.
+            audit.write("error.json", {"type": type(exc).__name__})
+            raise
 
     # ── transport: direct Messages API (cheaper per-token path) ───────
     def _run_messages(
