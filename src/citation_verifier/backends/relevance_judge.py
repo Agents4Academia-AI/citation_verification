@@ -728,12 +728,9 @@ def _parallel_map(items: list, fn, max_workers: int) -> list:
 
 
 def _max_output_tokens(n_items: int) -> int:
-    """Allow for grouped JSON framing, labels, confidence and justification.
+    """Bound grouped verdicts and optional evidence quotations with enough headroom."""
+    return min(16384, max(4096, 256 * n_items))
 
-    The old 96-token-per-claim allowance truncated otherwise valid judgments.
-    Keep a bounded allowance; the transport explicitly rejects a clipped answer.
-    """
-    return min(8192, max(4096, 256 * n_items))
 
 
 # ───────────────────────────────────────────────────────────────
@@ -836,8 +833,7 @@ _VERDICT_ALIASES = {
 # support. Conservative: only fires on explicit contradiction language, not on
 # mere absence ("does not mention/clarify", which is honest abstention).
 _CONTRADICTION_RE = re.compile(
-    r"\bcontradict|\bdoes not support\b|\bdo not support\b|\binconsistent with\b"
-    r"|\brefut|\bchronolog|\bthe opposite\b",
+    r"^contradicts\s*:|\bthe evidence contradicts the claim\b",
     re.IGNORECASE,
 )
 
