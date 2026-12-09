@@ -69,7 +69,7 @@ def test_fulltext_stage_supplies_targeted_pages_to_judge(monkeypatch):
     requests = []
     def judge(items):
         requests.extend(items)
-        return [RelevanceVerdict(SupportsClaim.SUPPORTS)]
+        return [RelevanceVerdict(SupportsClaim.SUPPORTS, evidence_quote='softmax body')]
     _escalate_to_full_text([record], [RelevanceVerdict()], judge)
     assert 'softmax body' in requests[0]['abstract']
     assert 'NOT complete text' in requests[0]['abstract']
