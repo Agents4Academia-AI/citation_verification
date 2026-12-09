@@ -65,12 +65,12 @@ def test_fulltext_stage_supplies_targeted_pages_to_judge(monkeypatch):
         claim=Claim(claim_id='c', text='softmax'), cited_as=CitedAs(raw='book'),
         resolved=Resolved(source='s2', title='Book', url='https://example.org/book.pdf'))
     monkeypatch.setattr(fulltext, 'full_text_with_trail', lambda *a, **k: fulltext.FullTextResult('opening', 'pdf', record.resolved.url))
-    monkeypatch.setattr(targeted_pdf, 'evidence_for_claim', lambda *a, **k: {'text':'softmax body', 'pages':[195], 'reason':'page search'})
+    monkeypatch.setattr(targeted_pdf, 'evidence_for_claim', lambda *a, **k: {'text':'softmax normalizes the probabilities', 'pages':[195], 'reason':'page search'})
     requests = []
     def judge(items):
         requests.extend(items)
-        return [RelevanceVerdict(SupportsClaim.SUPPORTS, evidence_quote='softmax body')]
+        return [RelevanceVerdict(SupportsClaim.SUPPORTS, evidence_quote='softmax normalizes the probabilities')]
     _escalate_to_full_text([record], [RelevanceVerdict()], judge)
-    assert 'softmax body' in requests[0]['abstract']
+    assert 'softmax normalizes the probabilities' in requests[0]['abstract']
     assert 'NOT complete text' in requests[0]['abstract']
     assert '195' in record.evidence[0].source
