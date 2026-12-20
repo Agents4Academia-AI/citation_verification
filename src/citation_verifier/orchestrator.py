@@ -515,7 +515,10 @@ def run_verification(
 
     # 3) Run the chosen backend over the stubs.
     _progress("verifying", count=len(stubs))
-    backend_impl = _get_backend(backend, settings)
+    backend_settings = settings
+    if backend == "agentic" and settings.judge_audit_dir is None:
+        backend_settings = settings.model_copy(update={"judge_audit_dir": work_dir / "judge-audit"})
+    backend_impl = _get_backend(backend, backend_settings)
     if backend_impl is None:
         result.errors.append(
             f"backend {backend!r} unavailable (sibling 'backends' package not "

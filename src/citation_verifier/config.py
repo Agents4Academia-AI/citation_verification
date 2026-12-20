@@ -102,6 +102,7 @@ class Settings(BaseModel):
     scan_max_pages: int = Field(default=20, description="Pages of one scanned PDF the model reads.")
 
     # ── Paths ──
+    judge_audit_dir: Path | None = Field(default=None, description="Exact prose-judge prompts and responses; run output directory by default.")
     papers_dir: Path = Field(default=Path("papers"), description="Per-paper artifact dir (source, refs, report.json, run.json).")
     chbench_data_dir: Path = Field(
         default=Path("/scratch/datasets/citation_verification_benchmark"),
