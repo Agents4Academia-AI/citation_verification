@@ -531,6 +531,15 @@ class LLMRelevanceJudge:
         with self._lock:
             self.usage.add(usage_from_message(resp, self.model, "agentic"))
             self.calls += 1
+        if getattr(resp, "stop_reason", None) == "max_tokens":
+            # The permissive parser can salvage complete objects from a truncated
+            # array. They are only a prefix, not a completed judgment of the batch.
+            # Surface a run error instead of accepting that prefix and rejudging
+            # whichever citations happened to fall after the output boundary.
+            raise self._mark_unavailable(
+                f"incomplete Messages API judgment: output token limit ({max_tokens}) reached; "
+                "increase the response allowance or reduce the judgment batch size"
+            )
         return "".join(
             getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"
         )
@@ -829,8 +838,7 @@ _VERDICT_ALIASES = {
 # support. Conservative: only fires on explicit contradiction language, not on
 # mere absence ("does not mention/clarify", which is honest abstention).
 _CONTRADICTION_RE = re.compile(
-    r"\bcontradict|\bdoes not support\b|\bdo not support\b|\binconsistent with\b"
-    r"|\brefut|\bchronolog|\bthe opposite\b",
+    r"^contradicts\s*:|\bthe evidence contradicts the claim\b",
     re.IGNORECASE,
 )
 
