@@ -425,8 +425,9 @@ def test_a_page_whose_stated_authors_are_others_is_not_the_work():
 
 
 def test_what_the_page_states_is_compared_with_the_citation():
-    """Authors and year are the page's, not copies of the citation's — so a wrong year
-    or a co-author the page does not list is reported, as for any record."""
+    """Authors and year are the page's, not copies of the citation's — so a co-author the
+    page does not list is reported, as for any record. The year is read off the page but
+    never compared: a work's versions carry different years."""
     from citation_verifier.stages.correctness import fill_correctness
 
     url = "https://smith.example.org/deep-learning-for-graphs.pdf"
@@ -436,7 +437,7 @@ def test_what_the_page_states_is_compared_with_the_citation():
     loc, _ = _locator([url], pages={url: pdf})
     rec = fill_correctness(_record(GRAPHS, cited), resolver=_Nothing(), web=loc)
     assert rec.exists == Exists.YES and rec.resolved.authors == ["J. Smith"] and rec.resolved.year == 2016
-    assert any(i.startswith("year mismatch: cited 2019 vs 2016") for i in rec.metadata_issues)
+    assert not any("year" in i for i in rec.metadata_issues)
     web = next(e for e in rec.evidence if e.kind == "web")
     assert "title, author and year read off it" in web.quote
 

@@ -8,8 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from citation_verifier.extract import latex as L
 from citation_verifier.extract import pdf as P
 from citation_verifier.interfaces import Candidate, PaperSource
@@ -263,10 +261,13 @@ def test_invented_coauthors_behind_a_correct_first_author_are_reported():
     # An abbreviated but correct list is clean, and so is "et al." truncation.
     assert C._author_issue(["He, K.", "Zhang, X.", "Ren, S.", "Sun, J."], _HE) is None
     assert C._author_issue(["Kaiming He"], _HE) is None
-    # The new rule needs a record at least as long as the citation: one carrying fewer
-    # authors is truncated, and every name past its end would "not be on the paper".
+    # A name past the end of the record's list is on the record nowhere: an invented
+    # co-author appended to a real list is reported like any other.
     issue = C._author_issue(["Kaiming He", "Xiangyu Zhang", "Jane Invented", "Bob Madeup"], _HE[:3])
-    assert issue is None or "not on the canonical author list" not in issue
+    assert issue and "'Jane Invented'" in issue and "'Bob Madeup'" in issue
+    # …unless the record is so long that its source may have cut it.
+    big = [f"Person{i} Name{i}" for i in range(100)]
+    assert C._author_issue([*big, "Bob Madeup"], big) is None
 
 
 def test_a_name_spelled_differently_is_not_an_invented_coauthor():
@@ -276,12 +277,12 @@ def test_a_name_spelled_differently_is_not_an_invented_coauthor():
         # what a PDF leaves in an author field besides the name
         (["Noam Shazeer", "*Azalia Mirhoseini", "*Krzysztof Maziarz", "and Jeff Dean. 2017"],
          ["Noam Shazeer", "Azalia Mirhoseini", "Krzysztof Maziarz", "Jeff Dean"]),
-        (["Mark Chen", "Jerry Tworek", "Henrique Ponde De Oliveira Pinto", "et al"],
-         ["Mark Chen", "Jerry Tworek", "Heewoo Jun", "Henrique Pondé de Oliveira Pinto"]),
+        (["Mark Chen", "Jerry Tworek", "Henrique Pondé de Oliveira Pinto", "et al"],
+         ["Mark Chen", "Jerry Tworek", "Henrique Ponde De Oliveira Pinto", "Heewoo Jun"]),
         (["Ashish Vaswani", "Ł ukasz Kaiser", "and Illia Polosukhin. 2017"],
          ["Ashish Vaswani", "Lukasz Kaiser", "Illia Polosukhin"]),
-        (["Devis Tuia", "Fernando Pérez- Cruz", "and Gustavo Camps-Valls"],
-         ["D. Tuia", "F. Pérez-Cruz", "Gustau Camps-Valls"]),
+        (["Devis Tuia", "Fernando Pérez- Cruz", "and Gustau Camps-Valls"],
+         ["D. Tuia", "F. Pérez-Cruz", "G. Camps-Valls"]),
         # transliteration, and an accent command a source failed to decode
         (["Frikha, A.", "Krompaß, D.", "Köpken, H.G.", "Tresp, V."],
          ["A. Frikha", "Denis Krompass", "Hans-Georg Koepken", "Volker Tresp"]),
@@ -295,6 +296,16 @@ def test_a_name_spelled_differently_is_not_an_invented_coauthor():
     ]
     for cited, canonical in clean:
         assert C._author_issue(cited, canonical) is None, (cited, C._author_issue(cited, canonical))
+    # Order is part of the citation: a list that skips the record's third author puts the
+    # next one at the wrong position, and that is reported.
+    issue = C._author_issue(
+        ["Mark Chen", "Jerry Tworek", "Henrique Ponde De Oliveira Pinto", "et al"],
+        ["Mark Chen", "Jerry Tworek", "Heewoo Jun", "Henrique Pondé de Oliveira Pinto"],
+    )
+    assert issue and "the citation leaves out 1 author" in issue and "'Heewoo Jun'" in issue
+    # Two given names spelled out differently are two names, whatever the letters share:
+    # only the fixed forms of one name (initials, orders, joined syllables) agree.
+    assert C._author_issue(["Gustavo Camps-Valls"], ["Gustau Camps-Valls"]) is not None
     # …and the people who really are not on the paper are still named.
     issue = C._author_issue(["Kaiming He", "Xiangyu Zhang", "Jane Invented", "and Bob Madeup. 2016"], _HE)
     assert issue and "2 cited authors are not on the canonical author list" in issue
@@ -318,11 +329,11 @@ def test_an_acronym_and_the_name_it_stands_for_are_one_venue():
             ("CVPR", "2016 IEEE Conference on Computer Vision and Pattern Recognition (CVPR)"),
             ("ICML", "Proceedings of Machine Learning Research")]   # a series, not a venue
     for cited, canonical in same:
-        assert C._venues_match(cited, canonical), (cited, canonical)
+        assert not C._venues_disagree(cited, canonical), (cited, canonical)
     for cited, canonical in [("ICML", "International Conference on Learning Representations"),
                              ("NeurIPS", "IEEE Conference on Computer Vision and Pattern Recognition"),
                              ("ACL", "Nature")]:
-        assert not C._venues_match(cited, canonical), (cited, canonical)
+        assert C._venues_disagree(cited, canonical), (cited, canonical)
 
 
 def test_titles_are_compared_with_diacritics_folded():
@@ -345,7 +356,9 @@ def test_first_author_agreement_does_not_assume_the_surname_comes_first():
     other = Candidate(source="s2", title="t", authors=["Premkumar T. Devanbu"])
     assert R._first_author_agrees('Hindle, A., Barr, E. T. "On the naturalness"', other) is False
     assert R._first_author_agrees('"A title with no authors"', other) is None
-    assert R._cand_first_surname(Candidate(source="x", authors=["Müller, Jan"])) == "muller"
+    assert R._first_author_agrees('Müller, J.; Smith, A. "A title"', Candidate(source="x", authors=["Jan Muller"])) is True
+    # Position counts: the record's first author named second is not the first author.
+    assert R._first_author_agrees('Noam Shazeer; Ashish Vaswani "Attention is all you need" 2017', cand) is False
 
 
 def test_title_tier_stops_at_the_first_match_whose_author_agrees(monkeypatch):
@@ -370,7 +383,7 @@ def test_title_tier_stops_at_the_first_match_whose_author_agrees(monkeypatch):
 
     monkeypatch.setattr(paper_lookup, "search_semantic_scholar_match", s2_match)
     for name in ("search_crossref_by_fields", "search_arxiv_by_title", "search_crossref",
-                 "search_arxiv", "search_dblp", "search_semantic_scholar", "search_openalex"):
+                 "search_arxiv", "search_semantic_scholar", "search_openalex"):
         monkeypatch.setattr(paper_lookup, name, other)
     got = MultiSourceResolver(validate_urls=False)._resolve_uncached(
         'Ashish Vaswani, Noam Shazeer "Attention is all you need" NeurIPS 2017')
@@ -640,61 +653,28 @@ def test_among_records_of_one_work_the_one_dated_as_cited_wins():
 
 def test_a_copy_dated_away_from_the_citation_does_not_end_the_search(monkeypatch):
     """With the index that holds the original rate-limited, the first record to turn up
-    for a 2017 paper was a 2025 repost under a new DOI. It is a fallback, not an answer."""
-    from citation_verifier.grounding import paper_lookup
-    from citation_verifier.grounding.resolver import MultiSourceResolver, _should_search_arxiv
-
+    for a 2017 paper was a 2025 repost under a new DOI. It is a fallback, not an answer:
+    the rest of the title tier is asked for the copy dated as cited."""
     title = "A careful study of small and ordinary things"
     ref = f'Vaswani A, Shazeer N, Parmar N, Uszkoreit J "{title}" 2017'
-    assert not _should_search_arxiv(ref)      # nothing in it routes the title tier to arXiv
     authors = ["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"]
-    repost = _cand(title, authors, 2025, doi="10.65215/r5bs2d54")
-    original = _cand(title, authors, 2017, source="dblp")
-    on_arxiv = _cand(title, authors, 2017, source="arxiv")
-    asked = []
+    repost = {"source": "crossref", "title": title, "authors": authors, "year": 2025,
+              "doi": "10.65215/r5bs2d54", "abstract": _LEANDOJO_ABSTRACT}
+    original = {"source": "openalex", "title": title, "authors": authors, "year": 2017,
+                "abstract": _LEANDOJO_ABSTRACT}
 
-    def resolver(broad, arxiv=()):
-        r = MultiSourceResolver(validate_urls=False)
-
-        def arxiv_by_title(title, n, author):
-            asked.append(title)
-            return list(arxiv)
-
-        monkeypatch.setattr(paper_lookup, "search_arxiv_by_title", arxiv_by_title)
-        monkeypatch.setattr(paper_lookup, "fetch_semantic_scholar_by_doi", lambda *a, **k: [])
-        monkeypatch.setattr(r, "_id_query_steps", lambda reference: [])
-        monkeypatch.setattr(r, "_title_query_steps", lambda reference, n=4: [(lambda: [repost], ())])
-        monkeypatch.setattr(r, "_fetch", lambda fn, *args: fn(*args))
-        monkeypatch.setattr(r, "_broad_candidates", lambda reference, max_results=4: broad)
-        return r
-
-    assert resolver([original])._resolve_uncached(ref).year == 2017
-    assert resolver([])._resolve_uncached(ref).year == 2025       # nothing better: still resolved
-    # arXiv is asked by title even though the routing had skipped it for this reference.
-    assert asked and resolver([], arxiv=[on_arxiv])._resolve_uncached(ref).source == "arxiv"
+    r, calls = _title_tier(monkeypatch, crossref=[repost], openalex=[original])
+    assert r._resolve_uncached(ref).year == 2017
+    r, _ = _title_tier(monkeypatch, crossref=[repost])
+    assert r._resolve_uncached(ref).year == 2025       # nothing better: still resolved
     # A real title under invented authors: the copy dated as cited is still the better
     # record, so the finding stays "wrong authors", not "nothing found".
     wrong = f'Huang J, Poulis A, Pappas N, Weiss R "{title}" 2017'
-    assert resolver([original])._resolve_uncached(wrong).year == 2017
+    r, _ = _title_tier(monkeypatch, crossref=[repost], openalex=[original])
+    assert r._resolve_uncached(wrong).year == 2017
     # A record whose year agrees ends the search at once, as before.
-    r = resolver([])
-    monkeypatch.setattr(r, "_title_query_steps", lambda reference, n=4: [(lambda: [original], ())])
-    monkeypatch.setattr(r, "_broad_candidates", lambda *a, **k: pytest.fail("searched on after a good match"))
-    assert r._resolve_uncached(ref).year == 2017
-
-
-def test_an_abbreviated_conference_name_still_routes_to_arxiv():
-    """House styles abbreviate the venue word by word; that spelling shares no whole word
-    with the acronym or the full name, so arXiv was never asked."""
-    from citation_verifier.grounding.resolver import _should_search_arxiv
-
-    assert _should_search_arxiv("Vaswani A, Shazeer N. Attention is all you need. "
-                                "Adv Neural Inf Proces Syst. 2017;30:5998–6008.")
-    assert _should_search_arxiv("He K, Zhang X. Deep residual learning for image recognition. "
-                                "Proc IEEE Conf Comput Vis Pattern Recognit. 2016. p. 770–8.")
-    # A journal the table does not list as a conference is routed as before.
-    assert not _should_search_arxiv("Nielsen M, Skriver C. The use of chatbots in healthcare: "
-                                    "Systematic review. J Med Internet Res. 2021;23(2):e20531.")
+    r, calls = _title_tier(monkeypatch, s2=[dict(original, source="s2")], crossref=[repost])
+    assert r._resolve_uncached(ref).year == 2017 and calls == ["s2"]
 
 
 # ── the right work, with nothing to read ─────────────────────────────────────────────
@@ -728,7 +708,7 @@ def _title_tier(monkeypatch, *, s2=(), crossref=(), arxiv=(), openalex=()):
     monkeypatch.setattr(paper_lookup, "search_openalex_by_title", source("openalex", openalex))
     for name in ("search_openlibrary", "search_openreview"):
         monkeypatch.setattr(paper_lookup, name, source(name.removeprefix("search_"), ()))
-    for name in ("search_crossref", "search_arxiv", "search_dblp", "search_semantic_scholar",
+    for name in ("search_crossref", "search_arxiv", "search_semantic_scholar",
                  "search_openalex"):
         monkeypatch.setattr(paper_lookup, name, source("broad", ()))
     # Hermetic: no abstract is fetched by DOI from a live index to "top up" a record.
@@ -757,13 +737,9 @@ def test_a_record_with_nothing_to_read_does_not_end_the_search(monkeypatch):
     got = r._resolve_uncached(_LEANDOJO_REF)
     assert got is not None and got.doi == "10.52202/075280-0944" and not got.abstract
 
-    # arXiv is asked for a readable copy even when nothing in the reference routed the
-    # title tier there (the routing goes by the title's vocabulary).
-    from citation_verifier.grounding.resolver import _should_search_arxiv
-
+    # arXiv is asked for a readable copy whatever the reference's words.
     plain = "A careful study of small and ordinary things"
     ref = f'Yang, K., Swope, A., Gu, A. "{plain}" 2023'
-    assert not _should_search_arxiv(ref)
     r, calls = _title_tier(monkeypatch, crossref=[dict(proceedings, title=plain)],
                            arxiv=[dict(preprint, title=plain)])
     assert r._resolve_uncached(ref).arxiv_id == "2306.15626" and calls.count("arxiv") == 1
@@ -794,8 +770,8 @@ def test_a_hit_found_during_an_outage_is_cached_only_when_it_is_a_good_one(monke
     from citation_verifier.grounding.resolver import MultiSourceResolver
 
     written: list[str] = []
-    monkeypatch.setattr(resolve_cache, "read", lambda reference, model: None)
-    monkeypatch.setattr(resolve_cache, "write", lambda reference, found: written.append(found.title))
+    monkeypatch.setattr(resolve_cache, "read", lambda reference, model, variant="": None)
+    monkeypatch.setattr(resolve_cache, "write", lambda reference, found, variant="": written.append(found.title))
     monkeypatch.setattr(paper_lookup, "reset_failures", lambda: None)
 
     def resolve(found, failed):

@@ -14,24 +14,56 @@ would freeze a transient failure into a permanent one.
 Location: ``$CITATION_VERIFIER_CACHE`` if set, else ``$XDG_CACHE_HOME/citation-verifier``,
 else ``~/.cache/citation-verifier``. Every operation fails soft: an unwritable or corrupt
 cache degrades to no cache, never to an error.
+
+Entries are keyed on the code that made them as well as the reference: the version label
+is followed by a fingerprint of the grounding modules (:func:`code_fingerprint`), so a
+change to how a record is chosen or read retires the entries the old code chose, without
+anyone remembering to bump the label. A variant names the settings that change what the
+sources answer (a Semantic Scholar key does: with it, S2 answers).
 """
 
 from __future__ import annotations
 
+import functools
+import hashlib
 from pathlib import Path
 from typing import Any
 
 from ..diskcache import clear as _clear
 from ..diskcache import key_for, namespace_dir, read_json, write_json
 
-__all__ = ["cache_dir", "clear", "read", "write"]
+__all__ = ["cache_dir", "clear", "code_fingerprint", "read", "versioned", "write"]
 
-_VERSION = "v8"  # bump when the parsing — or the choice among records — that produces a Resolved changes
+_VERSION = "v16"  # bump when the parsing — or the choice among records — that produces a Resolved changes
+
+# The modules whose code decides which record a reference resolves to and what it says.
+_GROUNDING_SOURCES = (
+    "resolver.py", "paper_lookup.py", "title_match.py", "names.py", "resolve_cache.py",
+    "../venues.py", "../bibnotes.py",
+)
 
 
-def cache_dir() -> Path | None:
+@functools.lru_cache(maxsize=1)
+def code_fingerprint() -> str:
+    """A short hash of the grounding modules' source (see the module docstring)."""
+    h = hashlib.sha256()
+    here = Path(__file__).resolve().parent
+    for name in _GROUNDING_SOURCES:
+        try:
+            h.update((here / name).read_bytes())
+        except OSError:
+            h.update(name.encode())
+    return h.hexdigest()[:12]
+
+
+def versioned(label: str, variant: str = "") -> str:
+    """A cache version: ``label``, the code fingerprint, and the settings variant."""
+    return f"{label}-{code_fingerprint()}" + (f"-{variant}" if variant else "")
+
+
+def cache_dir(variant: str = "") -> Path | None:
     """Where entries are stored, or ``None`` when caching is off."""
-    return namespace_dir("resolve", _VERSION)
+    return namespace_dir("resolve", versioned(_VERSION, variant))
 
 
 def _key(ident: str) -> str:
@@ -39,9 +71,9 @@ def _key(ident: str) -> str:
     return key_for(ident)
 
 
-def read(reference: str, model: Any) -> Any | None:
+def read(reference: str, model: Any, variant: str = "") -> Any | None:
     """A previously cached ``Resolved`` for this reference, or ``None``."""
-    data = read_json(cache_dir(), _key(reference)) if (reference or "").strip() else None
+    data = read_json(cache_dir(variant), _key(reference)) if (reference or "").strip() else None
     if not isinstance(data, dict):
         return None
     try:
@@ -51,7 +83,7 @@ def read(reference: str, model: Any) -> Any | None:
 
 
 
-def write(reference: str, resolved: Any) -> None:
+def write(reference: str, resolved: Any, variant: str = "") -> None:
     """Store a successful resolution. Never raises."""
     if resolved is None or not (reference or "").strip():
         return
@@ -59,7 +91,7 @@ def write(reference: str, resolved: Any) -> None:
         payload = resolved.model_dump(mode="json")
     except AttributeError:
         return
-    write_json(cache_dir(), _key(reference), payload)
+    write_json(cache_dir(variant), _key(reference), payload)
 
 
 

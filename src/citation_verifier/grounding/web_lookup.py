@@ -38,30 +38,26 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from rapidfuzz import fuzz
-
 from ..diskcache import key_for, namespace_dir, read_json, write_json
 from ..errors import ModelUnavailable
 from ..schema import CitedAs, MatchMethod, Resolved
 from . import paper_lookup
 from .resolver import (
     _dict_to_candidate,
-    _fuzzy_title_score,
     _likely_title,
     _norm_title,
     _repeated_title,
-    _title_tokens_contradict,
     clean_title,
 )
+from .title_match import carries_title, content_tokens, norm_title, same_title, split_title
 
-__all__ = ["WebLocator", "WebLookup", "locator_for"]
+__all__ = ["WebLocator", "WebLookup", "locator_for", "read_cited_url"]
 
 _VERSION = "v3"
 _ON_HOST_URLS = 6  # pages of the cited institution's site read per lookup
 _SIBLING_PAGES = 8  # other pages of a report list followed per lookup
 _PAGE_BYTES = 800_000
 _PDF_BYTES = 8_000_000
-_TITLE_SCORE = 90.0
 
 _ARXIV_URL_RE = re.compile(r"arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})", re.I)
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s?#&\"'<>]+)")
@@ -76,13 +72,17 @@ class WebLookup:
     """What a web lookup came to.
 
     ``status``: ``record`` (an index record found through the web), ``page`` (the work's
-    own web page), ``none`` (searched, not found), ``failed`` or ``skipped``.
+    own web page), ``none`` (searched, not found), ``failed`` or ``skipped``; for the URL a
+    citation prints (:func:`read_cited_url`), ``other`` (it shows something else) or
+    ``blocked`` (it refused to be read). ``origin`` is ``web`` (a web search) or ``url``
+    (the cited URL).
     """
 
     status: str
     resolved: Resolved | None = None
     urls: list[str] = field(default_factory=list)
     detail: str = ""
+    origin: str = "web"
 
 
 class WebLocator:
@@ -227,15 +227,212 @@ def locator_for(search: Any, resolver: Any, settings: Any = None) -> WebLocator 
     return WebLocator(search, match, max_lookups=int(raw or 50))
 
 
+# ── the URL a citation prints ────────────────────────────────────────────────
+# Sites whose address names a repository or a model: /<owner>/<name>.
+_REPOSITORY_HOSTS = frozenset(("github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "huggingface.co"))
+# What sets a site's name apart from a page's title: "Title | Site", "Title — Site",
+# "Site - Title", "Title · Site".
+_SITE_SEP_RE = re.compile(r"\s+[|·—–-]\s+|\s*\|\s*")
+# A page heading that labels the title ("Title: …", arXiv) or an id before it ("[2408.08998] …").
+_TITLE_LABEL_RE = re.compile(r"^\s*(?:title\s*:\s*|\[[^\]]{1,40}\]\s*)", re.I)
+# Where the name of a work ends in its title: "EasyR1: An efficient … framework",
+# "LangChain, October 2022", "R1-V (2025)", "Tool — a library".
+_NAME_END_RE = re.compile(r"\s*[:,(]\s*|\s+[-–—]\s+")
+_PDF_HEAD = 3000  # characters of a PDF's first page in which its title is printed
+_PDF_MIN_WORDS = 3  # a shorter title is printed on too many first pages to identify one
+
+
+def read_cited_url(
+    reference: str, cited: CitedAs, url: str, match: Any = None, *, fetch_page: Any = None
+) -> WebLookup:
+    """What the URL a citation prints shows, read by fixed rules. Never raises.
+
+    The URL is the citation's own claim of where the work is, and it is checked like any
+    other: an address that answers proves only that something is there.
+
+    * **An identifier in it** — an arXiv id, a DOI, an ACL Anthology id, an OpenReview id, an
+      ISBN — or in the page's citation tags: the index record behind it, held against the
+      reference by the resolver's own rules (``match``), with the URL's DOI or arXiv id
+      counted as printed — so the record carrying it is the cited work unless its title
+      contradicts the cited one. A record that is not the cited work is reported: the URL
+      leads to another work.
+    * **The page**, when no record is the cited work. It is the cited work when it shows the
+      cited title:
+
+      - one of its titles (citation tags, ``og:title``, ``<title>``, ``<h1>``) is the cited
+        title by the title rules, once a site name set off by "|", "·" or a spaced dash, a
+        "Title:" label or a bracketed id is removed;
+      - a PDF's first page prints the cited title in full (three content words or more);
+      - a repository or model page is named as the cited title names the work ("EasyR1" for
+        "EasyR1: An efficient … framework", "langchain" for "LangChain, 2022").
+
+      Its authors, year and venue are what the page's citation tags state, and none when
+      they state none: the citation's own are never copied in, so a page without tags
+      leaves the cited authors unchecked, and says so.
+
+    Statuses: ``record``, ``page``, or ``other`` with ``detail`` saying what the URL shows.
+    """
+    fetch = fetch_page or _fetch_page
+    # The identifiers the URL carries are the citation's own, as if printed: a record
+    # carrying one is accepted unless its title contradicts the cited title.
+    doi, arxiv_id = _url_ids(url)
+    reference = " ".join(p for p in (reference, f"doi:{doi}" if doi else "", f"arXiv:{arxiv_id}" if arxiv_id else "") if p)
+    try:
+        rows = _records_behind(url, cited.year) if callable(match) else []
+        found = match(reference, [_dict_to_candidate(r) for r in rows]) if rows else None
+        if found is not None:
+            return WebLookup("record", found, [url], "read at the cited URL: the index record its identifier names", origin="url")
+        page = _read_page(fetch, url)
+        if page and callable(match) and not rows:
+            ids = [page.get("doi"), page.get("arxiv_id")]
+            rows = _records_for_ids(*ids, year=cited.year) if any(ids) else []
+            found = match(reference, [_dict_to_candidate(r) for r in rows]) if rows else None
+            if found is not None:
+                return WebLookup("record", found, [url], "read at the cited URL: the index record its page names", origin="url")
+        work = _cited_page_as_work(reference, cited, page, url)
+    except Exception:  # noqa: BLE001 — a page that cannot be read is not a finding
+        return WebLookup("other", urls=[url], detail="", origin="url")
+    if work is not None:
+        return WebLookup("page", work[0], [url], work[1], origin="url")
+    if rows:
+        other = next((r.get("title") for r in rows if r.get("title")), "")
+        return WebLookup("other", urls=[url], detail=f"the cited URL leads to another work: '{_clip(other)}'", origin="url")
+    shown = next(iter((page or {}).get("titles") or []), "")
+    detail = (
+        f"the cited URL answers, but its page does not show the cited title (the page reads '{_clip(shown)}')"
+        if shown
+        else "the cited URL answers, but no title could be read from its page"
+    )
+    return WebLookup("other", urls=[url], detail=detail, origin="url")
+
+
+def _cited_page_as_work(reference: str, cited: CitedAs, page: dict | None, url: str) -> tuple[Resolved, str] | None:
+    """The page at the cited URL as the cited work (see :func:`read_cited_url`), or ``None``."""
+    wanted = clean_title(cited.title or _likely_title(reference))
+    wanted = _repeated_title(wanted) or wanted
+    if not norm_title(wanted):
+        return None
+    title = _title_shown(wanted, page, url)
+    if not title:
+        return None
+    page = page or {}
+    stated = [a for a in page.get("authors") or [] if (a or "").strip()]
+    year = page.get("year")
+    read = "its title" + (", authors" if stated else "") + (" and year" if year else "") + " read off it"
+    if not stated:
+        read += "; it states no authors, so the cited ones are not checked"
+    resolved = Resolved(
+        source="url",
+        match_method=MatchMethod.DIRECT_URL,
+        match_score=1.0,
+        title=title,
+        authors=stated,
+        year=year,
+        venue=page.get("venue") or None,
+        url=url,
+        url_valid=True,
+        abstract=(page.get("description") or "")[:4000] or None,
+    )
+    return resolved, f"read at the cited URL: the work's own page — {read}"
+
+
+def _title_shown(wanted: str, page: dict | None, url: str) -> str:
+    """The title under which the page shows the cited work, or ``""``."""
+    if page and page.get("pdf"):
+        printed = norm_title(page["text"][:_PDF_HEAD])
+        if len(content_tokens(wanted)) >= _PDF_MIN_WORDS and norm_title(wanted) in printed:
+            return wanted
+        return ""
+    # A page that shows only the cited title's MAIN part — a name: "LangChain" — vouches for
+    # no subtitle; an invented "LangChain: Verified long-horizon memory for autonomous
+    # agents" is not the LangChain repository. The name stands for the cited title only
+    # when the title is the name, or when the page shows the rest of the title too. (A page
+    # showing the subtitle without the main title is the cited work, as a record is.)
+    main, sub = split_title(wanted)
+    for shown in [*((page or {}).get("titles") or []), *((page or {}).get("headings") or [])]:
+        for part in _title_parts(shown):
+            if not norm_title(part) or not same_title(wanted, part):
+                continue
+            if main and norm_title(part) == norm_title(main) and not _page_shows(page, sub):
+                continue
+            return part
+    name = _repository_name(url)
+    pieces = _NAME_END_RE.split(wanted, maxsplit=1)
+    lead, rest = pieces[0], (pieces[1] if len(pieces) > 1 else "")
+    if name and len(_key(name)) >= 2 and _key(name) == _key(lead):
+        if not norm_title(_DATE_RE.sub("", rest).strip(" ),.")):
+            return name  # the title is the name (and perhaps a date: "Langchain, October 2022")
+        if _page_shows(page, rest):
+            return wanted
+    return ""
+
+
+_DATE_RE = re.compile(
+    r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+    r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\b|\b(?:19|20)\d{2}\b"
+)
+
+
+def _page_shows(page: dict | None, text: str) -> bool:
+    """Does the page show ``text`` — as (a part of) its title, a heading, or in its
+    description, word for word?"""
+    page = page or {}
+    shown = [*(page.get("titles") or []), *(page.get("headings") or []), page.get("description") or ""]
+    return any(norm_title(part) and same_title(text, part) for s in shown for part in _title_parts(s)) or any(
+        carries_title(s, text) for s in shown
+    )
+
+
+def _title_parts(shown: str) -> list[str]:
+    """A page title as it is, and without the site name set off at its end, its start, or both."""
+    shown = _TITLE_LABEL_RE.sub("", shown or "").strip()
+    out = [shown]
+    seps = list(_SITE_SEP_RE.finditer(shown))
+    if seps:
+        out += [shown[: seps[-1].start()], shown[seps[0].end() :]]
+        if len(seps) > 1:
+            out.append(shown[seps[0].end() : seps[-1].start()])
+    return [p.strip() for p in out if p.strip()]
+
+
+def _repository_name(url: str) -> str:
+    """The repository (or model) a repository-host URL names: ``EasyR1`` for
+    ``github.com/hiyouga/EasyR1``; ``""`` for any other URL."""
+    parts = urllib.parse.urlsplit(url or "")
+    host = parts.netloc.lower().removeprefix("www.")
+    segments = [s for s in parts.path.split("/") if s]
+    if host == "huggingface.co" and segments[:1] in (["datasets"], ["spaces"]):
+        segments = segments[1:]
+    if host not in _REPOSITORY_HOSTS or len(segments) < 2:
+        return ""
+    return segments[1].removesuffix(".git")
+
+
+def _key(name: str) -> str:
+    """A name's letters and digits, lowercased: "Code-R1" and "code-r1" are one name."""
+    return re.sub(r"[^a-z0-9]", "", _fold(name))
+
+
+def _clip(text: str, n: int = 80) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
 # ── identifiers in URLs ──────────────────────────────────────────────────────
-def _records_behind(url: str, year: int | None) -> list[dict]:
-    """Index records for the identifiers a URL carries."""
+def _url_ids(url: str) -> tuple[str, str]:
+    """``(doi, arxiv_id)`` a URL carries — an ACL Anthology address is its DOI."""
     arxiv = _ARXIV_URL_RE.search(url or "")
     doi = _doi_in(url)
     acl = _ACL_URL_RE.search(url or "")
     if acl and not doi:
         doi = f"10.18653/v1/{acl.group(1)}"
-    rows = _records_for_ids(doi, arxiv.group(1) if arxiv else "", year=year)
+    return doi, arxiv.group(1) if arxiv else ""
+
+
+def _records_behind(url: str, year: int | None) -> list[dict]:
+    """Index records for the identifiers a URL carries."""
+    doi, arxiv_id = _url_ids(url)
+    rows = _records_for_ids(doi, arxiv_id, year=year)
     openreview = _OPENREVIEW_URL_RE.search(url or "")
     if openreview:
         rows += paper_lookup.fetch_openreview_by_id(openreview.group(1))
@@ -306,6 +503,7 @@ def _pdf_head_text(data: bytes) -> str:
 _META_RE = re.compile(r"<meta\s+[^>]*?(?:name|property)\s*=\s*[\"']([^\"']+)[\"'][^>]*?content\s*=\s*[\"']([^\"']*)[\"']", re.I)
 _META_REV_RE = re.compile(r"<meta\s+[^>]*?content\s*=\s*[\"']([^\"']*)[\"'][^>]*?(?:name|property)\s*=\s*[\"']([^\"']+)[\"']", re.I)
 _TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_H1_RE = re.compile(r"<h1[^>]*>(.*?)</h1>", re.I | re.S)
 _HREF_RE = re.compile(r"<a\s[^>]*?href\s*=\s*[\"']([^\"'#][^\"']*)[\"']", re.I)
 _MAX_LINKS = 1000
 _LISTING_PATH_RE = re.compile(r"(?i)report|paper|thes[ie]s|dissertation|publication|librar|series|archive")
@@ -322,7 +520,7 @@ def _read_page(fetch: Any, url: str) -> dict | None:
         text = " ".join(raw[1:].split())
         if len(text) < 40:
             return None  # a scan, or an empty file: nothing to check
-        return {"titles": [], "authors": [], "year": None, "venue": "", "doi": _doi_in(text[:3000]),
+        return {"titles": [], "headings": [], "authors": [], "year": None, "venue": "", "doi": _doi_in(text[:3000]),
                 "arxiv_id": "", "description": "", "host": urllib.parse.urlsplit(url).netloc.lower(),
                 "path": urllib.parse.urlsplit(url).path.lower(), "text": text[:20_000], "pdf": True}
     meta: dict[str, list[str]] = {}
@@ -343,8 +541,10 @@ def _read_page(fetch: Any, url: str) -> dict | None:
     text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
     text = html.unescape(re.sub(r"<[^>]+>", " ", text))
     host = urllib.parse.urlsplit(url).netloc.lower()
+    headings = [" ".join(html.unescape(re.sub(r"<[^>]+>", " ", h)).split()) for h in _H1_RE.findall(raw)[:5]]
     return {
         "titles": titles,
+        "headings": [h for h in headings if h],
         "authors": meta.get("citation_author") or [],
         "year": int(year.group(0)) if year else None,
         "venue": next(iter(meta.get("citation_conference_title") or meta.get("citation_journal_title") or []), ""),
@@ -376,20 +576,17 @@ def _page_as_work(reference: str, cited: CitedAs, page: dict, url: str) -> tuple
     wanted = _repeated_title(wanted) or wanted
     if not wanted:
         return None
-    probe = f"{wanted}."  # the title alone, as a reference the contradiction gate can read
     best, score = "", 0.0
-    if page.get("pdf"):
-        head = _norm_title(page["text"][:2500])
-        s = float(fuzz.partial_ratio(_norm_title(wanted), head)) if len(_norm_title(wanted)) >= 12 else 0.0
-        best, score = wanted, s
+    if page.get("pdf") and _printed_at(_norm_title(wanted), _norm_title(page["text"][:2500])):
+        best, score = wanted, 100.0
     for t in page["titles"]:
-        s = _fuzzy_title_score(wanted, t)
-        if s > score and not _title_tokens_contradict(probe, t):
-            best, score = t, s
+        own = "" if score else _page_title_is(t, wanted)
+        if own:
+            best, score = own, 100.0
     what = "the work's own page"
     authors: list[str] = []
     year: int | None = None
-    if score >= _TITLE_SCORE:
+    if score:
         byline = _near_title(page["text"][:6000] if page.get("pdf") else page["text"], wanted,
                              _BYLINE_BEFORE, _BYLINE_AFTER)
         authors = _authors_on_page(cited, page, byline)
@@ -419,6 +616,55 @@ def _page_as_work(reference: str, cited: CitedAs, page: dict, url: str) -> tuple
     return resolved, detail
 
 
+def _printed_at(norm_wanted: str, norm_text: str) -> tuple[int, int] | None:
+    """Where the title ``norm_wanted`` is printed in ``norm_text`` (both normalised), word
+    for word — or ``None``. A fixed rule, not a similarity score: the words of the title,
+    in order, from a word's start to a word's end. Extracted text splits a word at a line
+    break ("trans- formers") or loses a space, so the words may also run together or
+    apart; nothing else may differ. Titles under 12 characters are too short to look for.
+    """
+    if len(norm_wanted) < 12 or not norm_text:
+        return None
+    i = f" {norm_text} ".find(f" {norm_wanted} ")
+    if i >= 0:
+        return i, i + len(norm_wanted)
+    keep = [k for k, ch in enumerate(norm_text) if ch != " "]
+    squeezed = "".join(norm_text[k] for k in keep)
+    want = norm_wanted.replace(" ", "")
+    j = squeezed.find(want)
+    while j >= 0:
+        start, end = keep[j], keep[j + len(want) - 1] + 1
+        if (start == 0 or norm_text[start - 1] == " ") and (end == len(norm_text) or norm_text[end] == " "):
+            return start, end
+        j = squeezed.find(want, j + 1)
+    return None
+
+
+# What a page's <title> adds around the work's title: the site's name after (or before) a
+# bar, a spaced dash or a middle dot, and arXiv's "[2106.01345]".
+_SITE_SEP_RE = re.compile(r"\s+[|·•]\s+|\s+[-–—]\s+|\s*\|\s*")
+_ARXIV_TAG_RE = re.compile(r"^\s*\[[^\]]{4,30}\]\s*")
+
+
+def _page_title_is(page_title: str, wanted: str) -> str:
+    """The work's title as the page prints it, when the page's title is the cited title by
+    the fixed title rules (:func:`same_title`, the whole title); ``""`` when it is not.
+    The page's own additions are set aside first: arXiv's bracketed id, and the site's
+    name on the far side of a separator — the cited title is then what precedes or
+    follows one, whole ("Attention Is All You Need | Papers With Code"), and that part
+    alone is returned, so the site's name is not compared with the citation as part of
+    the title. A page titled with only a part of the cited title is not the cited work's
+    page."""
+    t = _ARXIV_TAG_RE.sub("", page_title or "").strip()
+    if same_title(t, wanted, parts=False):
+        return t
+    for m in _SITE_SEP_RE.finditer(t):
+        for part in (t[: m.start()].strip(), t[m.end():].strip()):
+            if same_title(part, wanted, parts=False):
+                return part
+    return ""
+
+
 # Where a work's page, or its first page, names its authors and date: just before the title
 # (a journal's running head, a listing's author column) or after it (the byline).
 _BYLINE_BEFORE, _BYLINE_AFTER = 300, 600
@@ -430,13 +676,11 @@ _YEAR_RE = re.compile(r"\b(1[89]\d{2}|20\d{2})\b")
 def _near_title(text: str, wanted: str, before: int, after: int) -> str:
     """The (normalised, accent-folded) text around where ``wanted`` is printed in ``text``,
     or ``""`` when it is not printed there."""
-    norm_wanted, norm = _norm_title(wanted), _norm_title(text)
-    if len(norm_wanted) < 12 or not norm:
+    norm = _norm_title(text)
+    hit = _printed_at(_norm_title(wanted), norm)
+    if hit is None:
         return ""
-    hit = fuzz.partial_ratio_alignment(norm_wanted, norm)
-    if hit is None or hit.score < _TITLE_SCORE:
-        return ""
-    return _fold(norm[max(0, hit.dest_start - before) : hit.dest_end + after])
+    return _fold(norm[max(0, hit[0] - before) : hit[1] + after])
 
 
 def _authors_on_page(cited: CitedAs, page: dict, byline: str) -> list[str]:
@@ -484,16 +728,14 @@ def _catalogue_entry(reference: str, cited: CitedAs, page: dict, wanted: str) ->
     """
     if page.get("pdf") or not _hosted_by_cited(page["host"], reference, cited):
         return None
-    norm_wanted, text = _norm_title(wanted), _norm_title(page["text"])
-    if len(norm_wanted) < 12:
+    text = _norm_title(page["text"])
+    hit = _printed_at(_norm_title(wanted), text)
+    if hit is None:
         return None
-    hit = fuzz.partial_ratio_alignment(norm_wanted, text)
-    if hit is None or hit.score < 95:
-        return None
-    window = _fold(text[max(0, hit.dest_start - _ENTRY_BEFORE) : hit.dest_end + _ENTRY_AFTER])
+    window = _fold(text[max(0, hit[0] - _ENTRY_BEFORE) : hit[1] + _ENTRY_AFTER])
     if not _cited_names_in(cited, window):
         return None
-    return float(hit.score), window
+    return 100.0, window
 
 
 def _sibling_pages(url: str, links: list[str]) -> list[str]:

@@ -9,7 +9,7 @@ The single public entry point (exported lazily as
   3. backend   : run the chosen :class:`VerificationBackend` ('agentic' or 'claude_code')
                  over the stubs -> filled records + per-run :class:`RunUsage`.
   4. finalize  : where the backend did not set a model-judged severity, derive it
-                 deterministically via :func:`schema.derive_severity`.
+                 deterministically via :func:`schema.record_severity`.
   3b. tables   : verify the related-work comparison tables — each ✓/✗ cell against the
                  paper its row cites (:mod:`citation_verifier.tables`). The prose pass
                  skips citations inside tables; this is where they are checked. Same
@@ -49,7 +49,7 @@ from .schema import (
     ModelTier,
     Severity,
     SupportsClaim,
-    derive_severity,
+    record_severity,
 )
 
 __all__ = ["run_verification", "finalize_severity", "TABLE_MODES"]
@@ -85,7 +85,7 @@ def finalize_severity(records: list[CitationRecord]) -> None:
         tier = getattr(rec.model_tier, "value", rec.model_tier)
         model_set = sev_val != Severity.OK.value and tier == ModelTier.JUDGE.value
         if not model_set:
-            rec.severity = derive_severity(rec.exists, rec.supports_claim, rec.priority)
+            rec.severity = record_severity(rec)
 
 
 def _append_source_links(records: list[CitationRecord]) -> None:
@@ -515,7 +515,10 @@ def run_verification(
 
     # 3) Run the chosen backend over the stubs.
     _progress("verifying", count=len(stubs))
-    backend_impl = _get_backend(backend, settings)
+    backend_settings = settings
+    if backend == "agentic" and settings.judge_audit and settings.judge_audit_dir is None:
+        backend_settings = settings.model_copy(update={"judge_audit_dir": work_dir / "judge-audit"})
+    backend_impl = _get_backend(backend, backend_settings)
     if backend_impl is None:
         result.errors.append(
             f"backend {backend!r} unavailable (sibling 'backends' package not "

@@ -75,8 +75,12 @@ becomes N records (it can be obligatory in one spot, background in another).
    bibliography ("Guo et al. (2017)") instead of being deleted with their sentence's subject.
 3. **Correctness** (`stages/correctness.py` over `grounding/`): resolve the
    reference against structured sources via the cascade **DOI > arXiv-id >
-   fuzzy-title** (fuzzy gated by author overlap + year ±1), validate the cited
-   URL, and fill `exists`, `resolved`, `metadata_issues`, `evidence`. Never from
+   title** (the cited title and first author by the fixed rules of
+   [`matching-rules.md`](matching-rules.md) — no similarity score), read the cited URL
+   for what it shows (never trusted for answering — `matching-rules.md` §5), hold an
+   author or title disagreement against the work's other versions (arXiv revisions, the
+   records in other indexes — §6; years are not compared),
+   and fill `exists`, `resolved`, `metadata_issues`, `evidence`. Never from
    memory; if nothing resolves and web is gated off, the verdict is `unresolved/inconclusive`,
    not `no`. One work often has several records — the article and its anniversary
    reprint, a paper and a repost under a new DOI — so among records with the same title
@@ -85,10 +89,12 @@ becomes N records (it can be obligatory in one spot, background in another).
    `data/venues.yaml`): every spelling of a venue maps to one key, so "NeurIPS", "NIPS"
    and "Adv. Neural Inf. Process. Syst." are one venue; a mismatch is asserted only when
    both sides are known venues that differ, and a preprint or proceedings-series record
-   ("arXiv", "PMLR") contradicts nothing. Beyond the paper indexes, the title tier asks
-   OpenAlex by fields (title + first author + year — it holds books and working papers),
-   Open Library for references that read as books, and OpenReview for workshop and
-   ICLR/TMLR papers (and, last, for any title nothing else placed). A record with nothing
+   ("arXiv", "PMLR") contradicts nothing. After the identifier lookups, the title tier asks
+   each index once by the cited title alone (no author, no year, never the whole
+   reference): Semantic Scholar, Crossref, arXiv, OpenAlex, Open Library for references
+   that read as books, and OpenReview — every index for every reference, no routing by the
+   reference's words. A colon title is asked for by its subtitle, except at Semantic Scholar
+   (`matching-rules.md` §3). A record with nothing
    to read (no abstract, no arXiv id) does not end the title tier: every remaining source is
    asked and a readable record of the same work is preferred. A short abstract counts only
    when it speaks of the title's subject (a series' boilerplate is a placeholder), by one
@@ -99,7 +105,9 @@ becomes N records (it can be obligatory in one spot, background in another).
    own arXiv page supplies the record, so a printed arXiv id still matches exactly. A
    source that keeps failing — rate-limited, out of
    its daily budget, behind a bot check — is left alone for a cool-down (a per-host breaker in
-   `paper_lookup`) instead of being retried on every request. When nothing placed it, the web is the last resort
+   `paper_lookup`) instead of being retried on every request. A failed source makes an
+   unfound reference "lookup incomplete", except Semantic Scholar when Crossref and
+   OpenAlex both answered: they hold its records (`docs/matching-rules.md` §8). When nothing placed it, the web is the last resort
    (`grounding/web_lookup.py` over `backends/web_search.py`, only in runs that use a model):
    a model with web search names the work's pages, and the code fetches the index record an
    identifier in them points to, or accepts a web-only work's own page when its title
@@ -136,8 +144,9 @@ becomes N records (it can be obligatory in one spot, background in another).
    (built only when the table pass builds its model). Results tables and tables
    without cited rows are out of scope. `tables="only"` runs this step alone.
 6. **Severity**: derived deterministically from
-   `(exists, supports_claim, priority)` via `derive_severity` (see DECISIONS.md),
-   so agent output and gold agree by construction.
+   `(exists, supports_claim, priority)` and the correctness findings (metadata
+   issues; "not found" after every source answered) via `record_severity` /
+   `derive_severity` (see DECISIONS.md §4), so agent output and gold agree by construction.
 7. **Render** (`render.py`): records → the exact SKILL.md 7-column table + a
    summary; plus `report.json` / `run.json` under `papers/<paper_id>/`.
 

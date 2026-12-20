@@ -821,18 +821,19 @@ def test_evidence_provider_degrades_instead_of_raising():
 
 def test_arxiv_search_is_not_gated_away_for_conference_references():
     """A reference citing proceedings ("… ICML. 2021") mentions neither "arxiv" nor a
-    topic keyword, so arXiv was never queried for it — 41 of one paper's 59 references.
-    That is invisible while Semantic Scholar answers and collapses resolution the moment
-    S2 rate-limits."""
-    from citation_verifier.grounding.resolver import _should_search_arxiv
+    topic keyword, so a routing by the reference's words never queried arXiv for it — 41
+    of one paper's 59 references. The title tier now asks arXiv for every reference."""
+    from citation_verifier.grounding import paper_lookup
+    from citation_verifier.grounding.resolver import MultiSourceResolver
 
+    r = MultiSourceResolver(validate_urls=False)
     for ref in (
         'Ni, Renkun. "Data augmentation for meta-learning". ICML. 2021',
         'Yao, Huaxiu. "Meta-learning with fewer tasks through task interpolation". ICLR. 2022',
         'Rajendran. "Meta-learning requires meta-augmentation". NeurIPS. 2020',
         'Liu et al. "A pruning approach". USENIX Security. 2024',
     ):
-        assert _should_search_arxiv(ref), ref
+        assert any(fn is paper_lookup.search_arxiv_by_title for fn, _ in r._title_query_steps(ref)), ref
 
 
 def test_a_columns_definition_is_never_the_papers_own_self_description():

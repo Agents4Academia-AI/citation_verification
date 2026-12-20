@@ -43,6 +43,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ..bibnotes import author_note, without_author_note
 from ..interfaces import PaperSource
 from ..schema import CitationRecord, CitedAs, Claim, Paper
 from .sentences import sentence_span
@@ -130,15 +131,29 @@ def parse_bib_text(text: str) -> dict[str, CitedAs]:
     """:func:`parse_bib` over BibTeX source held in a string. Fails soft to ``{}``."""
     try:
         import bibtexparser  # lazy: only needed on the .bib path
+        from bibtexparser.bibdatabase import UndefinedString
         from bibtexparser.bparser import BibTexParser
     except Exception:
         return {}
-    try:
-        parser = BibTexParser(common_strings=True)
-        parser.ignore_nonstandard_types = False
-        db = bibtexparser.loads(text, parser=parser)
-    except Exception:
-        return {}
+    # A macro the file uses but never defines ("month = july" — the predefined months are
+    # the three-letter ones — or a journal abbreviation) made the parser reject the whole
+    # file, and every reference of the paper went with it. Such a macro is read as its own
+    # name instead, and the file parsed again.
+    undefined: dict[str, str] = {}
+    while True:
+        try:
+            parser = BibTexParser(common_strings=True)
+            parser.ignore_nonstandard_types = False
+            parser.bib_database.strings.update(undefined)
+            db = bibtexparser.loads(text, parser=parser)
+            break
+        except UndefinedString as exc:
+            name = str(exc.args[0]) if exc.args else ""
+            if not name or name in undefined or len(undefined) >= 100:
+                return {}
+            undefined[name] = name
+        except Exception:
+            return {}
 
     out: dict[str, CitedAs] = {}
     for entry in getattr(db, "entries", []):
@@ -161,9 +176,24 @@ def parse_bib_text(text: str) -> dict[str, CitedAs]:
             venue=venue,
             doi=_bib_doi(entry),
             arxiv_id=_bib_arxiv_id(entry),
-            url=(entry.get("url") or None),
+            url=_bib_url(entry),
         )
     return out
+
+
+def _bib_url(entry: dict[str, str]) -> str | None:
+    """The URL a ``.bib`` entry gives: its ``url`` field, or one written into
+    ``howpublished`` or ``note`` (``\\url{…}`` or bare) — the usual place for a
+    repository, a blog post or a model card."""
+    url = (entry.get("url") or "").strip()
+    if url:
+        return url
+    for field_name in ("howpublished", "note"):
+        value = entry.get(field_name) or ""
+        m = re.search(r"\\url\{([^}]+)\}", value) or _URL_IN_TEXT.search(value)
+        if m:
+            return (m.group(1) if m.re.groups else m.group(0)).strip().rstrip(".,;")
+    return None
 
 
 def _bib_text(value: str | None) -> str | None:
@@ -179,9 +209,12 @@ def _bib_text(value: str | None) -> str | None:
 # journal — ``journal = {arXiv preprint arXiv:1706.03762}`` — or only in the URL.
 _BIB_ARXIV_FIELDS = ("eprint", "arxiv", "journal", "note", "howpublished", "url", "volume", "number")
 _BIB_ARXIV_ID_RE = re.compile(
-    r"(?:arxiv[:\s/]*|abs/|pdf/)?\b(\d{4}\.\d{4,5})(?:v\d+)?\b|\b([a-z\-]+(?:\.[A-Z]{2})?/\d{7})\b",
+    r"(?:arxiv[:\s/]*|abs/|pdf/)?\b(\d{4}\.\d{4,5})(?:v\d+)?\b|\b([a-z\-]+(?:\.[A-Z]{2})?/\d{7})\b"
+    # "arXiv:0507025": an old-style number with its archive left out
+    r"|arxiv[:\s]*((?:9[1-9]|0[0-7])(?:0[1-9]|1[0-2])\d{3})(?:v\d+)?(?![\d.])",
     re.IGNORECASE,
 )
+_OLD_ARXIV_NUMBER_RE = re.compile(r"((?:9[1-9]|0[0-7])(?:0[1-9]|1[0-2])\d{3})(?:v\d+)?")
 
 
 def _bib_arxiv_id(entry: dict[str, str]) -> str | None:
@@ -201,9 +234,13 @@ def _bib_arxiv_id(entry: dict[str, str]) -> str | None:
             kind = (entry.get("archiveprefix") or entry.get("eprinttype") or "arxiv").lower()
             if "arxiv" not in kind:
                 continue
+            old = _OLD_ARXIV_NUMBER_RE.fullmatch(value)
+            if old:  # eprint = {0507025}, primaryClass = {cs}: the archive is the class's
+                archive = (entry.get("primaryclass") or "").split(".")[0].strip().lower()
+                return f"{archive}/{old.group(1)}" if re.fullmatch(r"[a-z\-]+", archive) else old.group(1)
         m = _BIB_ARXIV_ID_RE.search(value)
         if m:
-            return m.group(1) or m.group(2)
+            return m.group(1) or m.group(2) or m.group(3)
     return None
 
 
@@ -247,11 +284,15 @@ _ARXIV_IN_TEXT = re.compile(
     # "arXiv:1706.03762", "arxiv.org/abs/…", and the DBLP / Semantic-Scholar BibTeX form
     # "ArXiv, abs/1706.04599" / "CoRR, abs/1412.6980".
     r"(?:arXiv:\s*|arxiv\.org/(?:abs|pdf)/|\b(?:arXiv|CoRR)\s*[,.]?\s*(?:preprint\s*)?abs/)"
-    r"([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+/\d{7})",
+    r"([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+/\d{7}"
+    r"|(?:9[1-9]|0[0-7])(?:0[1-9]|1[0-2])\d{3}(?:v\d+)?(?![\d.]))",  # old-style, no archive
     re.IGNORECASE,
 )
 _DOI_IN_TEXT = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", re.IGNORECASE)
 _URL_IN_TEXT = re.compile(r"https?://[^\s{}]+")
+# A TeX comment: an unescaped % to the end of the line, with the line break and the next
+# line's indentation, which TeX skips too.
+_TEX_COMMENT_RE = re.compile(r"(?<!\\)%[^\n]*\n[ \t]*")
 _YEAR_IN_TEXT = re.compile(r"\((19|20)\d{2}[a-z]?\)|\b(19|20)\d{2}\b")
 
 
@@ -370,6 +411,8 @@ def split_author_block(block: str) -> list[str]:
     one only means the author check is skipped.
     """
     text = re.sub(r"\s+", " ", block or "").strip()
+    if author_note(text):
+        return []  # "[Anonymous]": a note where the names belong names nobody
     for _ in range(3):  # "…, et al. (2017)." carries more than one trailer
         text = _AUTHOR_TAIL_RE.sub("", text).strip(" .,;")
     if not text:
@@ -465,7 +508,9 @@ def publication_year(reference: str, title: str | None = None) -> int | None:
     publication year after the title or beside the venue, so: drop the title and the
     look-alikes, and take the LAST year that remains.
     """
-    whole = _strip_ids(reference or "")
+    # A note where the authors belong is no dated text: "[… from retrieved metadata]" read
+    # as an access note and took the year after it along.
+    whole = _strip_ids(without_author_note(reference))
     outside = whole
     if title:
         # Whitespace- and case-insensitive: a PDF line-wraps the title it printed.
@@ -489,7 +534,14 @@ _MAX_YEAR = 2100  # a sanity bound, not a calendar: "2020s" and page 2401 are ca
 
 
 def _parse_bibitems(text: str) -> dict[str, CitedAs]:
-    """Parse every ``\\bibitem`` entry in ``text`` into ``{cite_key: CitedAs}``."""
+    """Parse every ``\\bibitem`` entry in ``text`` into ``{cite_key: CitedAs}``.
+
+    TeX comments are dropped first, as TeX drops them: a ``%`` (not ``\\%``) ends the
+    line and swallows the line break and the next line's indentation. BibTeX writes one
+    wherever it wraps a long URL ("…/845aa-%" + newline + "1c2d…"); read as text, the
+    URL ended at the wrap.
+    """
+    text = _TEX_COMMENT_RE.sub("", text or "")
     matches = list(_BIBITEM_RE.finditer(text))
     out: dict[str, CitedAs] = {}
     for i, m in enumerate(matches):

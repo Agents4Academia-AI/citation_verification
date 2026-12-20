@@ -30,9 +30,21 @@ import os
 import re
 import unicodedata
 from collections import Counter
+from types import SimpleNamespace
 from typing import Any
 
 from .. import venues
+from ..bibnotes import author_note
+from ..grounding.names import is_initials, same_person
+from ..grounding.title_match import (
+    carries_title,
+    content_tokens,
+    norm_title,
+    printed_reference_carries,
+    same_title,
+    same_title_as_parsed,
+    title_without_byline,
+)
 from ..interfaces import Resolver
 from ..schema import CitationRecord, CitedAs, Evidence, Exists, MatchMethod, Resolved
 
@@ -86,18 +98,33 @@ def _resolve_and_compare(record: CitationRecord, resolver: Resolver, web: Any = 
         return record
 
     via_web = None
+    url_note = ""
     if resolved is None or resolved.match_method is MatchMethod.NONE:
-        # No structured match — but a citation can still be a verifiable web/software/
-        # system-card object (GitHub repo, model system card). Try the cited URL
-        # directly before abstaining, then the web.
-        if _try_direct_url(record):
-            return record
-        via_web = _web_lookup(web, reference, record)
+        # No structured match — but the work may be where the citation says it is: a
+        # repository, a model card, a blog post, or a paper behind an identifier the URL
+        # carries. The cited URL is read before the web is searched.
+        via_url = _cited_url_lookup(record, resolver, reference)
+        blocked = via_url is not None and via_url.status == "blocked"
+        if via_url is not None and via_url.resolved is not None:
+            via_web = via_url
+        else:
+            # A blocked address (401/403/429 — GitHub's hourly limit without a token) says
+            # nothing about the work; the web search still runs.
+            url_note = via_url.detail if via_url is not None else ""
+            via_web = _web_lookup(web, reference, record)
         if via_web is None or via_web.resolved is None:
             # Absence is a red flag, not proof of fabrication: abstain.
             record.exists = Exists.UNRESOLVED
             record.resolved = resolved
-            record.metadata_issues = [_unresolved_note(resolver) + _web_note(via_web, resolver)]
+            if blocked:
+                record.resolved = None
+                record.metadata_issues = [url_note]  # "url access blocked: …" — the lookup is incomplete
+                url_note = ""
+            else:
+                record.metadata_issues = [_unresolved_note(resolver) + _web_note(via_web, resolver)]
+            record.metadata_issues += _with_url_note(
+                _arxiv_id_issues(record.cited_as, None, resolver, reference), url_note
+            ) + _doi_issues(record.cited_as, None, resolver)
             return record
         resolved = via_web.resolved
 
@@ -114,46 +141,75 @@ def _resolve_and_compare(record: CitationRecord, resolver: Resolver, web: Any = 
     if resolved.match_method == MatchMethod.FUZZY_TITLE:
         reject = _reject_bad_fuzzy_match(record.cited_as, resolved)
         if reject:
-            # The scholarly candidate was wrong, but the cited URL may still be a
-            # live web/software object (e.g. LangChain's GitHub repo) — try it, then
-            # the web, unless the candidate came from the web already.
-            if _try_direct_url(record):
-                return record
+            # The scholarly candidate was wrong, but the work may be where the citation
+            # says it is (LangChain's GitHub repository) — read the cited URL, then search
+            # the web, unless the candidate came from one of them already.
             if via_web is None:
-                via_web = _web_lookup(web, reference, record)
-                alt = via_web.resolved if via_web is not None else None
-                if alt is not None and not (
-                    alt.match_method == MatchMethod.FUZZY_TITLE and _reject_bad_fuzzy_match(record.cited_as, alt)
-                ):
-                    resolved, reject = alt, None
-                    issues = _diff_metadata(record, resolved)
+                for look in (lambda: _cited_url_lookup(record, resolver, reference),
+                             lambda: _web_lookup(web, reference, record)):
+                    via_web = look()
+                    if via_web is not None and via_web.status == "blocked":
+                        url_note, via_web = via_web.detail, None
+                        continue
+                    alt = via_web.resolved if via_web is not None else None
+                    if alt is not None and not (
+                        alt.match_method == MatchMethod.FUZZY_TITLE and _reject_bad_fuzzy_match(record.cited_as, alt)
+                    ):
+                        resolved, reject = alt, None
+                        issues = _diff_metadata(record, resolved)
+                        break
+                    if via_web is not None and via_web.origin == "url" and via_web.resolved is None:
+                        url_note = via_web.detail  # what the URL shows instead
             if reject:
                 record.exists = Exists.UNRESOLVED
                 record.resolved = None
                 record.metadata_issues = [
                     f"abstained from a weak fuzzy-title match — {reject}" + _web_note(via_web, None)
-                ]
+                ] + _with_url_note(_arxiv_id_issues(record.cited_as, None, resolver, reference), url_note) + (
+                    _doi_issues(record.cited_as, None, resolver)
+                )
                 return record
 
     # A record with the cited title whose authors share no name with the citation is kept
     # as "a real paper credited to the wrong people" — but it is as likely a namesake whose
     # namesake was simply not among the records the indexes returned (a book's title found
-    # as another group's paper, while the index holding the book was down). The web gets a
-    # second look; a record it finds that the cited authors did write replaces this one.
-    if via_web is None and web is not None and _authors_disjoint(record.cited_as, resolved):
-        second = _web_lookup(web, reference, record)
-        alt = second.resolved if second is not None else None
-        if alt is not None and _authors_agree(record.cited_as, alt) and not (
-            alt.match_method == MatchMethod.FUZZY_TITLE and _reject_bad_fuzzy_match(record.cited_as, alt)
-        ):
-            resolved, via_web = alt, second
-            issues = _diff_metadata(record, resolved)
+    # as another group's paper, while the index holding the book was down). The cited URL,
+    # then the web, get a second look; a record found there that the cited authors did
+    # write replaces this one.
+    if via_web is None and _authors_disjoint(record.cited_as, resolved):
+        for look in (lambda: _cited_url_lookup(record, resolver, reference),
+                     lambda: _web_lookup(web, reference, record)):
+            second = look()
+            alt = second.resolved if second is not None else None
+            if alt is not None and _authors_agree(record.cited_as, alt) and not (
+                alt.match_method == MatchMethod.FUZZY_TITLE and _reject_bad_fuzzy_match(record.cited_as, alt)
+            ):
+                resolved, via_web = alt, second
+                issues = _diff_metadata(record, resolved)
+                break
 
     record.resolved = resolved
     record.exists = Exists.YES
-    record.metadata_issues = issues
-    found = [_metadata_evidence(resolved)]
-    if via_web is not None and via_web.resolved is resolved:
+    issues, version_notes = _against_other_versions(record.cited_as, resolved, issues, resolver)
+    issues += _page_only_issues(record.cited_as, resolved)
+    record.metadata_issues = (
+        issues
+        + _arxiv_id_issues(record.cited_as, resolved, resolver, reference)
+        + _doi_issues(record.cited_as, resolved, resolver)
+        + _printed_url_issues(record.cited_as, resolved, via_web)
+    )
+    found = [_metadata_evidence(resolved), *version_notes]
+    published = _published_version(record.cited_as.venue or "", resolved.venue or "")
+    if published:
+        found.append(Evidence(
+            kind="metadata", source=str(resolved.source or "index"),
+            quote=(f"cited as the preprint; the record gives where the work was published: "
+                   f"{_short(published)}. Citing either version is right."),
+        ))
+    if via_web is not None and via_web.resolved is resolved and via_web.origin == "url":
+        found.append(Evidence(kind="url", source="cited URL", quote=via_web.detail,
+                              url=resolved.url or (via_web.urls[0] if via_web.urls else None)))
+    elif via_web is not None and via_web.resolved is resolved:
         found.append(
             Evidence(
                 kind="web",
@@ -216,6 +272,25 @@ def _web_note(outcome: Any, resolver: Resolver | None) -> str:
     return ""
 
 
+def _this_year() -> int:
+    import datetime  # noqa: PLC0415 — only here
+
+    return datetime.date.today().year
+
+
+def _record_lists(authors: list[str] | None) -> str:
+    """``"; the record lists A, B and C"`` — the people a citation that names nobody should
+    name, from the record found (by its identifier or title); ``""`` when it names nobody
+    either."""
+    names = [a for a in authors or [] if (a or "").strip()]
+    if not names:
+        return ""
+    shown = names[:6]
+    listed = ", ".join(shown[:-1]) + f" and {shown[-1]}" if len(shown) > 1 else shown[0]
+    more = f" (and {len(names) - len(shown)} more)" if len(names) > len(shown) else ""
+    return f"; the record lists {listed}{more}"
+
+
 def _citation_defects(cited: CitedAs, canonical: list[str] | None = None) -> list[str]:
     """What is wrong with a citation on its face.
 
@@ -241,6 +316,10 @@ def _citation_defects(cited: CitedAs, canonical: list[str] | None = None) -> lis
             out.append(f"author listed twice: '{name}'")
         seen.setdefault(key, pos)
     raw = (cited.raw or "").strip()
+    note = author_note(raw) or next((n for n in cited.authors or [] if author_note(n)), "")
+    if note:
+        out.append(f"the citation names no authors: it prints '{_short(note, 60)}' in their place"
+                   f"{_record_lists(canonical)}")
     # A reference cut off mid-phrase ("… In Proceedings of the 62nd Annual Meeting of")
     # lost its year to extraction, not to its author.
     truncated = bool(re.search(r"(?i)\b(?:of|the|and|in|for|on|at|to|by|with)$|,$", raw))
@@ -272,34 +351,11 @@ def _is_nontitle(title: str | None) -> bool:
     )
 
 
-def _titles_diverge(a: str | None, b: str | None) -> bool:
-    """True when two titles are different works — neither is ~contained in the other.
-
-    A near-identical pair (one a subtitle-extended form of the other) leaves one side
-    almost fully covered; two genuinely different works each keep distinctive content
-    tokens (cited 'Reinforcement learning: An introduction, volume' vs candidate
-    'Introduction: The Challenge of Reinforcement Learning' — 'volume' vs 'challenge').
-    """
-    at, bt = _content_tokens(a), _content_tokens(b)
-    if len(at) < 2 or len(bt) < 2:
-        return False
-    inter = len(at & bt)
-    return max(inter / len(at), inter / len(bt)) < 0.85
-
-
 def _same_title(a: str | None, b: str | None) -> bool:
-    """True when two titles are one title: equal once normalised, or one a clean
-    extension of the other (a subtitle the other source drops). Content words that
-    differ — in either direction — make them two titles, however similar the rest."""
-    na, nb = _norm(a or ""), _norm(b or "")
-    if not na or not nb:
-        return True  # nothing to tell apart
-    if na == nb or na.replace(" ", "") == nb.replace(" ", ""):
-        return True
-    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
-    if long_.startswith(short) or long_.endswith(short):
-        return True  # "Llemma" vs "Llemma: An open language model for mathematics"
-    return _content_tokens(a) == _content_tokens(b)
+    """True when two titles are one title (:func:`grounding.title_match.same_title`):
+    the same words, or one the other without a subtitle that a separator sets apart.
+    A title that merely ends or begins with the other is a different title."""
+    return same_title(a, b)
 
 
 def _first_author_agrees(cited: CitedAs, canonical_first: str) -> bool:
@@ -312,7 +368,8 @@ def _first_author_agrees(cited: CitedAs, canonical_first: str) -> bool:
     waved through here as it is for the mismatch warning — "OpenAI" matched to a paper by
     an unrelated individual is exactly the wrong-paper case this guards.
     """
-    first = cited.authors[0] if cited.authors else ""
+    names = [a for a in cited.authors or [] if not author_note(a)]
+    first = names[0] if names else ""
     if not first:
         return True  # the citation names nobody to disagree with
     if not (canonical_first or "").strip():
@@ -321,8 +378,36 @@ def _first_author_agrees(cited: CitedAs, canonical_first: str) -> bool:
         return True
     if _same_author(first.replace("-", " "), canonical_first.replace("-", " ")):
         return True
-    surname = _name_key(canonical_first)[0]
-    return len(surname) >= 4 and surname in _fold(cited.raw or "")
+    return _named_in_author_segment(canonical_first, cited)
+
+
+def _named_in_author_segment(canonical: str, cited: CitedAs) -> bool:
+    """Is ``canonical`` the FIRST name the reference prints before its title?
+
+    The fallback for a parsed author list that came out wrong. It used to accept the
+    canonical surname anywhere in the printed reference, and a common surname is almost
+    always somewhere: a record by "Qian Zhang" was taken for a citation of "Hantao Zhang,
+    Yuhan Zhang, … Qing Zhang". Now the printed author part (before the title) is cut into
+    names again — "Surname, Initials" kept together — and its first name must be the
+    canonical person by the fixed name rules.
+    """
+    raw = cited.raw or ""
+    title = (cited.title or "").strip()
+    cut = raw.lower().find(title[:30].lower()) if title else -1
+    head = raw[:cut] if cut > 0 else raw[:200]
+    first = _first_printed_name(head)
+    return bool(first) and same_person(first, canonical)
+
+
+def _first_printed_name(head: str) -> str:
+    """The first person named in the author part of a printed reference."""
+    parts = [p.strip(" .") for p in re.split(r"\s*(?:;|,|\band\b|&)\s*", head) if p.strip(" .")]
+    if not parts:
+        return ""
+    # "Vaswani, A., Shazeer, N.": a surname followed by its initials is one name.
+    if len(parts) > 1 and all(is_initials(t) for t in parts[1].split()):
+        return f"{parts[0]}, {parts[1]}"
+    return parts[0]
 
 
 def _reject_bad_fuzzy_match(cited: CitedAs, candidate: Resolved) -> str | None:
@@ -345,19 +430,38 @@ def _reject_bad_fuzzy_match(cited: CitedAs, candidate: Resolved) -> str | None:
     authors = [a for a in (candidate.authors or []) if (a or "").strip()]
     if not authors:
         return f"closest candidate has no authors to corroborate ('{_short(ctitle)}')"
-    author_ok = bool(cited.authors and _first_author_agrees(cited, authors[0]))
-    year_gap = abs(cited.year - candidate.year) if (cited.year and candidate.year) else 0
+    # The people agree when the record's first author is the cited one, or when every
+    # cited person is on the record (the same people in another order — a finding about
+    # the citation's order, reported downstream, not a different work).
+    names = [n for n in _clean_cited_authors(cited.authors or []) if not _is_org_author(n)]
+    author_ok = bool(cited.authors) and (
+        _first_author_agrees(cited, authors[0])
+        or (len(names) >= 2 and all(_on_author_list(n, authors) for n in names))
+    )
+    year_gap = abs(cited.year - candidate.year) if (cited.year and candidate.year) else 0  # identifies; not reported
+
+    # 2b) A citation that names nobody has only its title to identify the work by: the
+    #     record must have the cited title itself, in a year that does not contradict it.
+    #     A similar title in a near year identified an invented "Neural scaling laws for
+    #     language model agents" (2023) as Kaplan et al.'s "Scaling laws for neural
+    #     language models".
+    searched = _as_searched(cited)
+    if not _clean_cited_authors(cited.authors or []):
+        if not _whole_title_agrees(searched, ctitle):
+            return f"the citation names no authors and the closest candidate's title is another ('{_short(ctitle)}')"
+        if year_gap > 2:
+            return (f"the citation names no authors and the closest candidate with its title is "
+                    f"from {candidate.year}, not {cited.year} ('{_short(ctitle)}')")
 
     # 3) A WRONG first author is the strongest single "different work" signal for a
     #    title-only match. Pair it with any corroborating signal and reject — a
     #    confident wrong match (which then mis-feeds the relevance judge) is worse
     #    than abstaining.
+    #    A URL in the citation is no such signal: the cited URL is read for what it
+    #    shows, and a record with the cited title stays the cited work whatever the
+    #    citation links to ("Sparse autoencoders can interpret randomly initialized
+    #    transformers" under invented authors, with the arXiv link, is that paper).
     if cited.authors and not author_ok:
-        # (a) the citation carries a URL (a release/blog/repo/system card, e.g. Genie 2
-        #     → deepmind.google): a fuzzy SCHOLARLY match by a different author is almost
-        #     always the wrong paper — prefer the URL path / unresolved.
-        if (cited.url or "").strip():
-            return f"different author + the citation is a URL/release, not this paper ('{_short(ctitle)}')"
         # (b) a SHORT cited title (≤2 distinctive tokens — "OpenAI o3-mini", "Genie 2")
         #     matches longer unrelated titles as a coincidental substring (o3-mini was
         #     matched to a pneumonia paper that merely mentions it), and a generic one
@@ -367,26 +471,22 @@ def _reject_bad_fuzzy_match(cited: CitedAs, candidate: Resolved) -> str | None:
 
         if len(_content_tokens(clean_title(cited.title))) <= 2:
             return f"different author on a short cited title (coincidental match) ('{_short(ctitle)}')"
-        # (c) a second failing axis: year off >1, OR the titles genuinely diverge.
-        if year_gap > 1 or _title_poorly_covered(cited.title, ctitle) or _titles_diverge(cited.title, ctitle):
-            return f"closest candidate's author and title/year contradict ('{_short(ctitle)}')"
-        # (d) the titles are not the SAME title. A wrong first author on the exact title
-        #     is a finding about the citation (a real paper credited to the wrong people —
-        #     kept, and reported as an author mismatch). A wrong first author on a title
-        #     that is merely close is a different paper: cited "Deep Residual Learning for
-        #     Image Recognition" was accepted as "Deep Learning for Image Recognition" by
-        #     other authors, one content word apart and inside every looser threshold
-        #     above, and the relevance judge was then handed the wrong paper.
-        if not _same_title(cited.title, ctitle):
-            return f"different first author and a different title ('{_short(ctitle)}')"
+        # (c) only the WHOLE cited title, by the fixed title rules, is the cited work
+        #     under other people: a real, specific title credited to invented people in
+        #     an invented year ("Kingma, Ba. DeepFM: …, 2015" for Guo et al. 2017) is that
+        #     work, and its people are the finding — an author mismatch; the year is not
+        #     compared. A record with only a part of the cited title ("Fifteen years
+        #     later" for "A tutorial on particle filtering and smoothing: Fifteen years
+        #     later"), or with a title that is merely close ("Deep Learning for Image
+        #     Recognition" for "Deep Residual Learning for Image Recognition"), by other
+        #     people is another work.
+        if not _whole_title_agrees(searched, ctitle):
+            return f"different first author and not the cited title ('{_short(ctitle)}')"
 
-    # 4) Even with a matching/unknown author: a large year gap + diverging titles is a
-    #    different work (a 1998 textbook vs a 1992 chapter sharing only generic words).
-    if year_gap > 2 and _titles_diverge(cited.title, ctitle):
-        return (
-            f"closest candidate is a different work — cited {cited.year} vs {candidate.year}, "
-            f"titles diverge ('{_short(ctitle)}')"
-        )
+    # 4) Whoever the people are, the record's title must be the cited title by the fixed
+    #    title rules — never one merely similar to it.
+    if not _title_agrees(searched, ctitle):
+        return f"closest candidate's title is another ('{_short(ctitle)}')"
     return None
 
 
@@ -397,20 +497,6 @@ _TITLE_STOP = {"the", "a", "an", "and", "or", "of", "to", "in", "for", "on", "wi
 def _content_tokens(title: str | None) -> set[str]:
     """Distinctive content tokens of a title (lowercased, >3 chars, stopwords out)."""
     return {t for t in _norm(title or "").split() if len(t) > 3 and t not in _TITLE_STOP}
-
-
-def _title_poorly_covered(cited_title: str | None, resolved_title: str | None, thresh: float = 0.6) -> bool:
-    """True when the resolved title omits MOST of the cited title's content tokens.
-
-    Catches a short/generic match that dropped the cited title's specific topic
-    (the failure ``_strings_match``'s substring rule lets through). Abstains from
-    judging when there is too little title to compare.
-    """
-    ct = _content_tokens(cited_title)
-    rt = _content_tokens(resolved_title)
-    if len(ct) < 3 or not rt:
-        return False
-    return len(ct & rt) / len(ct) < thresh
 
 
 # Human-readable names for the grounding sources, for the unresolved note.
@@ -447,6 +533,13 @@ def _unresolved_note(resolver: Resolver) -> str:
             f"network), so this reference was NOT fully searched; re-run before reading "
             f"anything into it"
         )
+    covered_fn = getattr(resolver, "covered_sources", None)
+    covered = list(covered_fn()) if callable(covered_fn) else []
+    if covered:
+        # Said, not hidden: the search counts as complete because the sources that did
+        # answer hold what the silent one holds (the resolver's covered_sources rule).
+        where = (f"{where} ({', '.join(covered)} did not respond; Crossref and OpenAlex, "
+                 f"which hold its records, did)") if where else where
     return (
         f"could not retrieve a confident match — searched {where}"
         if where
@@ -454,78 +547,285 @@ def _unresolved_note(resolver: Resolver) -> str:
     )
 
 
-def _try_direct_url(record: CitationRecord) -> bool:
-    """Verify a citation that points at a web/software/system-card URL.
+def _cited_url_lookup(record: CitationRecord, resolver: Any, reference: str) -> Any:
+    """What the URL the citation prints shows — a :class:`web_lookup.WebLookup` — or
+    ``None`` when it prints none or the address is unreachable; ``dead`` when it no longer
+    exists (404/410), with a note saying so.
 
-    Fallback when the structured cascade found nothing (or rejected a wrong fuzzy
-    match): a GitHub repo / model system card / Notion page can still be a real
-    object reachable by URL. On a LIVE url -> ``exists=yes`` as a ``DIRECT_URL``
-    match (a web/software object, NOT a scholarly title match), backfilling
-    title/authors/year from the cited reference. On a BLOCKED (gated/bot-blocked)
-    url -> abstain with an *actionable* reason instead of a false ``yes`` — a later
-    run with GITHUB_TOKEN / S2_API_KEY / a search key can recover it. Returns
-    ``True`` when it set the record's verdict. Network is lazy + fail-soft.
+    An address that answers is read, never taken on trust (:func:`web_lookup.read_cited_url`):
+    the work is the index record behind an identifier in it, or the page when the page
+    shows the cited title, and its authors and year are what the record or the page
+    states. A live address that shows something else is ``other``, with what it shows. A
+    BLOCKED (gated / bot-blocked) address is ``blocked``, with an actionable reason — a
+    later run with GITHUB_TOKEN / S2_API_KEY / a search key can recover it. Network is
+    lazy and fail-soft.
     """
     raw = (record.cited_as.url or "").strip()
     if not raw:
-        return False
-    from ..grounding import url_validate  # lazy: network helper, keeps import light
+        return None
+    from ..grounding import url_validate, web_lookup  # lazy: network helpers, keep import light
 
     chk = url_validate.validate_citation_url(raw, github_token=os.environ.get("GITHUB_TOKEN"))
     if chk is None:
-        return False
-    cited = record.cited_as
-    if chk.status == "live":
-        record.exists = Exists.YES
-        record.resolved = Resolved(
-            source="url",
-            match_method=MatchMethod.DIRECT_URL,
-            match_score=1.0,
-            url=chk.url,
-            url_valid=True,
-            title=cited.title,
-            authors=list(cited.authors or []),
-            year=cited.year,
-        )
-        record.metadata_issues = []
-        record.evidence = _dedupe_evidence(
-            record.evidence
-            + [
-                Evidence(
-                    kind="url",
-                    source=chk.method,
-                    quote=f"cited URL verified live (HTTP {chk.http}) — web/software/system-card object",
-                    url=chk.url,
-                )
-            ]
-        )
-        return True
+        return None
     if chk.status == "blocked":
-        record.exists = Exists.UNRESOLVED
-        record.resolved = None
-        record.metadata_issues = [
-            f"url access blocked: HTTP {chk.http} from direct fetch ({chk.url}); no configured "
-            "API/search fallback validated — set GITHUB_TOKEN / S2_API_KEY or a search key and re-run"
-        ]
-        return True
-    return False  # dead / network error -> let the normal abstain proceed
+        return web_lookup.WebLookup(
+            "blocked",
+            urls=[chk.url],
+            detail=(
+                f"url access blocked: HTTP {chk.http} from direct fetch ({chk.url}); no configured "
+                "API/search fallback validated — set GITHUB_TOKEN / S2_API_KEY or a search key and re-run"
+            ),
+            origin="url",
+        )
+    if chk.status == "dead":
+        return web_lookup.WebLookup(
+            "dead", urls=[chk.url], origin="url",
+            detail=f"the cited URL does not resolve: {chk.url}" + (f" (HTTP {chk.http})" if chk.http else ""),
+        )
+    if chk.status != "live":
+        return None  # a network error -> let the normal abstain proceed
+    match = getattr(resolver, "_match", None)
+    return web_lookup.read_cited_url(reference, record.cited_as, chk.url, match if callable(match) else None)
+
+
+def _doi_issues(cited: CitedAs, resolved: Resolved | None, resolver: Any) -> list[str]:
+    """What is wrong with the DOI the citation prints, when it is not the record's.
+
+    A DOI names one work. One that is not the record's is looked up: registered as
+    another version of the cited work (the journal article of a conference paper) it is
+    no finding; registered as another work, or not registered at all, it is. An arXiv DOI
+    is the arXiv id, checked as one; a registry that does not answer is no finding.
+    """
+    doi = (cited.doi or "").strip().lower()
+    if not doi or doi.startswith("10.48550/"):
+        return []
+    if resolved is not None and (resolved.doi or "").lower() == doi:
+        return []
+    lookup = getattr(resolver, "doi_record", None)
+    if not callable(lookup):
+        return []
+    try:
+        status, record = lookup(doi)
+    except Exception:  # noqa: BLE001 — fail soft
+        return []
+    if status == "missing":
+        return [f"DOI {doi} is not registered: doi.org does not know it"]
+    if status != "found" or not record:
+        return []
+    titles = [t for t in (cited.title, resolved.title if resolved else None) if t]
+    if not titles or any(_same_title(record.get("title"), t) for t in titles) or printed_reference_carries(
+        record.get("title"), cited.raw, cited.title
+    ):
+        return []
+    who = next((a for a in record.get("authors") or [] if a), "") or "unknown authors"
+    return [f"DOI {doi} names another work: '{_short(record.get('title') or '')}' ({who}, {record.get('year') or 'n.d.'})"]
+
+
+def _printed_url_issues(cited: CitedAs, resolved: Resolved, via_web: Any) -> list[str]:
+    """A URL the citation prints that is dead, when the work was found elsewhere.
+
+    The record's own link is checked as the record's (:func:`_diff_metadata`); a DOI or
+    arXiv address is checked as that identifier; a URL the work was found through
+    answered. Any other — a repository, a project page, an OpenReview forum — is fetched
+    once: one that no longer exists (404/410, or a host that does not answer) is reported.
+    A blocked or rate-limited address is not: it may well exist.
+    """
+    raw = (cited.url or "").strip()
+    if not raw or (via_web is not None and getattr(via_web, "origin", "") == "url"):
+        return []
+    low = raw.lower()
+    if _printed_url(cited, resolved.url) and (resolved.url or "").lower().rstrip("/") == low.rstrip("/"):
+        return []
+    if re.search(r"(?i)\bdoi\.org/|\barxiv\.org/(?:abs|pdf)/", low):
+        return []
+    from ..grounding import url_validate  # lazy: network helper, keep import light
+
+    try:
+        chk = url_validate.validate_citation_url(raw, github_token=os.environ.get("GITHUB_TOKEN"))
+    except Exception:  # noqa: BLE001 — fail soft
+        return []
+    if chk is None or chk.status != "dead":
+        return []
+    return [f"the cited URL does not resolve: {chk.url}" + (f" (HTTP {chk.http})" if chk.http else "")]
+
+
+def _page_only_issues(cited: CitedAs, resolved: Resolved) -> list[str]:
+    """What a citation found only as a web page leaves unchecked.
+
+    A page that shows the cited title is the work, but it vouches for nothing else: a
+    repository page names no authors and no year, so invented authors and an invented
+    year on a real repository's citation went through clean. The citation's authors and
+    year that the page does not state are reported as unchecked.
+    """
+    if resolved.match_method != MatchMethod.DIRECT_URL or resolved.source != "url":
+        return []
+    unchecked = []
+    if _clean_cited_authors(cited.authors or []) and not [a for a in resolved.authors or [] if (a or "").strip()]:
+        unchecked.append("authors")
+    if cited.year and not resolved.year:
+        unchecked.append("year")
+    if not unchecked:
+        return []
+    what = " and ".join(unchecked)
+    return [f"the cited {what} could not be checked: the work was found only as the cited page, which states none"]
+
+
+def _with_url_note(arxiv_issues: list[str], url_note: str) -> list[str]:
+    """The arXiv-id findings, then what the cited URL showed — unless an arXiv finding
+    already says it (the URL is that id's abstract page)."""
+    return arxiv_issues + ([url_note] if url_note and not arxiv_issues else [])
 
 
 # ───────────────────────────────────────────────────────────────
 # Metadata comparison
 # ───────────────────────────────────────────────────────────────
+def _arxiv_id_issues(cited: CitedAs, resolved: Resolved | None, resolver: Any, reference: str) -> list[str]:
+    """What is wrong with the arXiv id the citation prints.
+
+    The resolver accepts an id only when its record has the cited title, and otherwise
+    goes on to find the work by its title — so an id that names another paper used to
+    pass unremarked: the work was found, the id that points elsewhere was never shown.
+    And an old-style number printed without its archive ("arXiv:0507025") names one
+    paper per archive; it is reported with the archive of the cited work, or — when no
+    paper with that number is the cited one — with the closest of them.
+
+    The cited work is the record with the cited title (the resolved title too, or — when
+    no title was parsed — the reference as printed). A record by the cited first author
+    under another title is the cited work when the reference resolved by its title (a
+    retitled preprint); when it did not, the id is reported as that author's paper under
+    another title, since the record cannot tell a retitling from a wrong id.
+
+    Needs the resolver's :meth:`arxiv_records`; ``[]`` when it has none, when the
+    citation prints no id, or when the lookup did not answer.
+    """
+    lookup = getattr(resolver, "arxiv_records", None)
+    if not callable(lookup):
+        return []
+    try:
+        cited_id, records = lookup(reference)
+    except Exception:  # noqa: BLE001 — fail soft: no record, no finding
+        return []
+    if not cited_id:
+        return []
+    bare = "/" not in cited_id and "." not in cited_id
+    if not records:
+        # Nothing came back for the id: arXiv was not reached, or it has no such paper.
+        # Its own page tells the two apart; an id that names no paper is reported.
+        exists = getattr(resolver, "arxiv_id_exists", None)
+        if bare or not callable(exists):
+            return []
+        try:
+            found = exists(cited_id)
+        except Exception:  # noqa: BLE001 — fail soft
+            found = None
+        return [f"arXiv id {cited_id} does not exist: arXiv has no paper with that id"] if found is False else []
+    from rapidfuzz import fuzz  # a core dependency; imported here to keep import cheap
+
+    raw = _norm(cited.raw or "")
+    prefix = f"arXiv id {cited_id} lacks its archive prefix"
+
+    def has_cited_title(c: Any) -> bool:
+        titles = [t for t in (cited.title, resolved.title if resolved else None) if t]
+        if titles:
+            return any(_same_title(c.title, t) for t in titles) or printed_reference_carries(
+                c.title, cited.raw, cited.title
+            )
+        # No title was parsed (an author field the parser could not read, say): the
+        # reference as printed must carry the record's whole title, word for word.
+        return not (c.title or "").strip() or not raw or carries_title(cited.raw, c.title)
+
+    def has_cited_first_author(c: Any) -> bool:
+        # The same person by the fixed name rules — not merely the same surname: "Wei Wang"
+        # and "Xiaolong Wang" are two people, and an id naming the second's paper is wrong.
+        # A first author with the cited surname under another given name is the cited one
+        # only when a second cited person is on the record too (the same group's paper).
+        if not (cited.authors and c.authors):
+            return False
+        if _first_author_agrees(cited, c.authors[0]):
+            return True
+        names = _clean_cited_authors(cited.authors)
+        return (
+            bool(names) and _name_key(names[0])[0] == _name_key(c.authors[0])[0]
+            and any(_on_author_list(n, c.authors[1:]) for n in names[1:])
+        )
+
+    own = next((c for c in records if has_cited_title(c)), None)
+    if own is not None:
+        return [f"{prefix}: arXiv:{_ARXIV_VERSION_RE.sub('', own.arxiv_id)}"] if bare else []
+
+    kin = next((c for c in records if has_cited_first_author(c)), None)
+    own_id = _ARXIV_VERSION_RE.sub("", (resolved.arxiv_id if resolved else "") or "").lower()
+    if kin is not None and own_id and own_id == _ARXIV_VERSION_RE.sub("", kin.arxiv_id).lower():
+        # The work found by its title IS this arXiv paper, which was titled otherwise there.
+        return [f"{prefix}: arXiv:{_ARXIV_VERSION_RE.sub('', kin.arxiv_id)}"] if bare else []
+    if kin is not None and _an_earlier_version_has_the_title(resolver, kin.arxiv_id, has_cited_title):
+        # Retitled after the citation copied it: an earlier version had the cited title.
+        return [f"{prefix}: arXiv:{_ARXIV_VERSION_RE.sub('', kin.arxiv_id)}"] if bare else []
+    if kin is not None:
+        # Retitled, or another paper by the same author: the record cannot tell which.
+        lead = f"{prefix}; arXiv:{_ARXIV_VERSION_RE.sub('', kin.arxiv_id)} is" if bare else f"arXiv id {cited_id} is"
+        return [f"{lead} a paper by the cited first author under another title: {_arxiv_work(kin)}"]
+
+    target = _norm(cited.title or (resolved.title if resolved else "") or cited.raw or "")
+    other = max(records, key=lambda c: fuzz.token_set_ratio(_norm(c.title or ""), target))
+    if bare:
+        return [f"{prefix}, and no paper with that number is the cited work; the closest is {_arxiv_work(other)}"]
+    return [f"arXiv id {cited_id} names another paper: {_arxiv_work(other)}"]
+
+
+def _an_earlier_version_has_the_title(resolver: Any, arxiv_id: str, has_cited_title: Any) -> bool:
+    """Did some version of arXiv paper ``arxiv_id`` carry the cited title?
+
+    arXiv's records give the latest version's title, and a preprint retitled after it
+    was cited ("REINFORCE++: A Simple and Efficient Approach for Aligning Large Language
+    Models", renamed in a later revision) then reads as the cited author's other paper.
+    Its version history settles it. ``False`` when the history cannot be read.
+    """
+    lookup = getattr(resolver, "arxiv_versions_by_id", None)
+    if not callable(lookup):
+        return False
+    try:
+        versions = [v for v in lookup(arxiv_id) or [] if isinstance(v, dict)]
+    except Exception:  # noqa: BLE001 — fail soft: no history, no exception made
+        return False
+    return any(v.get("title") and has_cited_title(SimpleNamespace(title=v["title"])) for v in versions)
+
+
+_SURNAME_PARTICLES = frozenset(("da", "de", "del", "della", "der", "di", "du", "la", "le", "ten", "ter", "van", "von"))
+
+
+def _arxiv_work(c: Any) -> str:
+    """``arXiv:<id> '<title>' (<Surname> et al., <year>)`` for an arXiv record."""
+    names = [a for a in c.authors if a]
+    who = "unknown authors"
+    if names:
+        tokens = names[0].split()
+        i = len(tokens) - 1
+        while i > 0 and tokens[i - 1].lower() in _SURNAME_PARTICLES:
+            i -= 1  # "Yvann Le Fay" -> "Le Fay"
+        who = " ".join(tokens[i:]) + (" et al." if len(names) > 1 else "")
+    return f"arXiv:{_ARXIV_VERSION_RE.sub('', c.arxiv_id)} '{_short(c.title or '')}' ({who}, {c.year or 'n.d.'})"
+
+
 def _diff_metadata(record: CitationRecord, resolved: Resolved) -> list[str]:
     """List human-readable mismatches between ``cited_as`` and the canonical record."""
     issues: list[str] = []
     cited = record.cited_as
+    # A reference that opens with the work's title names nobody: whatever was parsed as
+    # its authors is the title's opening words, and its title is the record's.
+    bare = _opens_with_title(cited, resolved)
 
     # Title
-    if cited.title and resolved.title and not _strings_match(cited.title, resolved.title):
+    if not bare and cited.title and resolved.title and not _title_agrees(cited, resolved.title):
         issues.append(f"title mismatch: cited '{_short(cited.title)}' vs '{_short(resolved.title)}'")
 
-    # Year (the canonical/published year may differ from an arXiv year by ~1).
-    if cited.year and resolved.year and abs(cited.year - resolved.year) > 1:
-        issues.append(f"year mismatch: cited {cited.year} vs {resolved.year}")
+    # Year: not compared. A work's versions — the preprint, its revisions, the published
+    # article, a reprint — carry different years, and a citation of any of them is right;
+    # the year only picks, among a work's records, the one dated as cited (resolver).
+    # One exception: a year after the current one is no version's year.
+    if cited.year and cited.year > _this_year():
+        issues.append(f"the cited year {cited.year} is in the future")
 
     # Venue
     venue_issue = _venue_issue(cited.venue or "", resolved.venue or "")
@@ -533,15 +833,195 @@ def _diff_metadata(record: CitationRecord, resolved: Resolved) -> list[str]:
         issues.append(venue_issue)
 
     # Authors (first-author + overlap heuristic).
-    author_issue = _author_issue(cited.authors, resolved.authors)
-    if author_issue:
-        issues.append(author_issue)
+    if bare:
+        issues.append(f"the citation names no authors: it opens with the title{_record_lists(resolved.authors)}")
+    else:
+        issues.extend(_author_issues(cited.authors, resolved.authors, cited.raw))
 
-    # URL liveness (only when the resolver actually checked it).
-    if resolved.url_valid is False:
-        issues.append(f"cited/resolved URL did not validate: {resolved.url}")
+    # URL liveness — of a URL the citation printed. The record's own link (an index's
+    # placeholder DOI such as ACM's 10.5555/…) is no part of the citation, and a dead one
+    # says nothing about it.
+    if resolved.url_valid is False and _printed_url(cited, resolved.url):
+        issues.append(f"the cited URL did not validate: {resolved.url}")
 
     return issues
+
+
+def _whole_title_agrees(cited: CitedAs, title: str | None) -> bool:
+    """:func:`_title_agrees` with the WHOLE cited title: a record with only its main title
+    or only its subtitle does not count."""
+    return same_title_as_parsed(cited.title, title, parts=False) or printed_reference_carries(
+        title, cited.raw, cited.title
+    )
+
+
+def _as_searched(cited: CitedAs) -> CitedAs:
+    """The citation with the title the resolver searched for: without a byline the
+    bibliography ran on after it (:func:`title_without_byline`). The record found that
+    way IS the cited work — the run-on byline is then a title finding, not another work."""
+    title = title_without_byline(cited.title, cited.authors)
+    return cited if title == (cited.title or "") else cited.model_copy(update={"title": title})
+
+
+def _title_agrees(cited: CitedAs, title: str | None) -> bool:
+    """Is ``title`` (a record's) the cited title, by the fixed title rules?
+
+    :func:`same_title` decides — not a similarity score: "Applications of LLMs in legal
+    document analysis" is not "Legal Document Analysis", though one ends with the other.
+    Two things a parser does to a title are allowed for: text it glued on after the title
+    ended, and a cut that left part of a title the reference prints whole
+    (:func:`printed_reference_carries`). Glued text follows the title after a full stop —
+    "… you need. In NeurIPS", "… decision theory. econ.EM", "… Optimization. now
+    Publishers Inc" — or after a comma that opens the pages or the volume ("…
+    Reliability, pp. 863–871"); the title is then what precedes one of those, word for
+    word, never a part of it cut elsewhere.
+    """
+    return same_title_as_parsed(cited.title, title) or printed_reference_carries(title, cited.raw, cited.title)
+
+
+def _printed_url(cited: CitedAs, url: str | None) -> bool:
+    """True when ``url`` is one the citation printed: its URL, its DOI or its arXiv id."""
+    u = (url or "").lower().rstrip("/")
+    if not u:
+        return False
+    if cited.url and cited.url.lower().rstrip("/") == u:
+        return True
+    if cited.doi and cited.doi.lower() in u:
+        return True
+    stem = _ARXIV_VERSION_RE.sub("", cited.arxiv_id or "").lower()
+    return bool(stem) and stem in u
+
+
+_LIST_MARKER_RE = re.compile(r"^\s*(?:\[\d{1,3}\]|\d{1,3}\.)\s+")
+
+
+def _opens_with_title(cited: CitedAs, resolved: Resolved) -> bool:
+    """True when the reference as printed opens with the record's title — names nobody.
+
+    Machine-written bibliographies print entries with no authors ("Proper scoring rules
+    and Bregman divergences. arXiv preprint arXiv:1502.01178, 2015."). Read as an author
+    list, the title's first words ("Proper scoring rules and", "Beyond") were compared
+    with the record's first author and reported as a first-author mismatch. A reference
+    whose parsed authors are on the record names them, wherever it prints them.
+    """
+    raw = (cited.raw or "").strip()
+    title = resolved.title or ""
+    if not raw or not title or author_note(raw):
+        return False
+    record_people = [a for a in resolved.authors or [] if (a or "").strip()]
+    if any(_on_author_list(n, record_people) for n in _clean_cited_authors(cited.authors)):
+        return False
+    body = _LIST_MARKER_RE.sub("", raw)
+    nt = norm_title(title)
+    if len(nt.split()) < 3:
+        return False  # a short title can coincide with a name
+    nb = norm_title(body)
+    if nb == nt or nb.startswith(nt + " "):
+        return True
+    first = re.split(r"\.\s+", body, maxsplit=1)[0]
+    return len(content_tokens(first)) >= 2 and same_title(first, title)
+
+
+def _against_other_versions(
+    cited: CitedAs, resolved: Resolved, issues: list[str], resolver: Any
+) -> tuple[list[str], list[Evidence]]:
+    """Drop the findings that another version of the work answers, with a note of it.
+
+    A record is one version of a work — the latest arXiv revision, the journal article —
+    and the citation may be of another. Its findings are held against the others before
+    they stand:
+
+    * **authors and title** against every version arXiv lists, read off arXiv's own
+      pages: an index's copy of an arXiv record can misspell a name ("Haiquan Wang" for
+      "Huan Wang"), and a later revision can reorder the authors or change the title — and
+      against the work's records in other indexes (:meth:`other_records`): the NeurIPS
+      version of a preprint can add two authors. A title is also looked for as cited, by
+      the record's people, in every index and on arXiv: the preprint a citation copied
+      can carry another title than the journal article an index serves. A citation that
+      matches some version exactly is right about it.
+
+    The note says which version the citation follows; it is evidence, not a finding.
+    Asked only when there is something to answer, of a resolver that can (fakes and
+    other resolvers need not).
+    """
+    notes: list[Evidence] = []
+    author_findings = set(_author_issues(cited.authors, resolved.authors, cited.raw))
+    disputed = {
+        "author list": [i for i in issues if i in author_findings],
+        "title": [i for i in issues if i.startswith("title mismatch")],
+    }
+    if not (disputed["author list"] or disputed["title"]):
+        return issues, notes
+
+    def ask(name: str, *args: Any) -> list:
+        fn = getattr(resolver, name, None)
+        if not callable(fn):
+            return []
+        try:
+            return list(fn(*args) or [])
+        except Exception:  # noqa: BLE001 — degrade-not-crash
+            return []
+
+    fits = {
+        "author list": lambda v: bool(v.get("authors")) and not _author_issues(cited.authors, v["authors"], cited.raw),
+        "title": lambda v: bool(cited.title and v.get("title")) and _title_agrees(cited, v["title"]),
+    }
+    if disputed["author list"] or disputed["title"]:
+        versions = [v for v in ask("arxiv_versions", resolved) if isinstance(v, dict)]
+        for kind, found in disputed.items():
+            match = next((v for v in reversed(versions) if found and fits[kind](v)), None)
+            if match is None:
+                continue
+            issues = [i for i in issues if i not in found]
+            disputed[kind] = []
+            notes.append(_version_note(kind, match, versions[-1], resolved))
+        if disputed["author list"] or disputed["title"]:
+            others = [r for r in ask("other_records", resolved) if isinstance(r, dict)]
+            for kind, found in disputed.items():
+                match = next((r for r in others if found and fits[kind](r)), None)
+                if match is None:
+                    continue
+                issues = [i for i in issues if i not in found]
+                disputed[kind] = []
+                notes.append(_record_note(kind, match, resolved))
+        if disputed["title"] and cited.title:
+            # A version under another title is not found under the record's title: it is
+            # looked for under the cited one, by the record's people.
+            found = [r for r in ask("other_records", resolved, cited.title) if isinstance(r, dict)]
+            match = next((r for r in found if fits["title"](r)), None)
+            if match is not None:
+                issues = [i for i in issues if i not in disputed["title"]]
+                disputed["title"] = []
+                notes.append(_record_note("title", match, resolved))
+
+    return issues, notes
+
+
+
+
+def _record_note(kind: str, record: dict, resolved: Resolved) -> Evidence:
+    """The note that the citation follows the work's record in another index."""
+    where = " ".join(filter(None, (record.get("venue") or "", str(record.get("year") or "")))) or "another index"
+    quote = (f"the {kind} is as cited in the {record.get('source') or 'index'} record of the work "
+             f"({where}); the {resolved.source or 'index'} record differs")
+    doi = record.get("doi") or ""
+    return Evidence(kind="metadata", source=str(record.get("source") or "index"), quote=quote,
+                    url=f"https://doi.org/{doi}" if doi else None)
+
+
+def _version_note(kind: str, version: dict, latest: dict, resolved: Resolved) -> Evidence:
+    """The note that the citation follows an arXiv version other than the record."""
+    stem = _ARXIV_VERSION_RE.sub("", str(version.get("arxiv_id") or resolved.arxiv_id or ""))
+    k, n = version.get("version"), latest.get("version")
+    if version is latest:
+        quote = (f"the {kind} is as cited on arXiv's own page (v{n}); "
+                 f"the {resolved.source or 'index'} record differs")
+    else:
+        quote = f"the {kind} is as cited in arXiv v{k}; v{n}, the current version, changed it"
+    return Evidence(kind="metadata", source=f"arXiv v{k}", quote=quote,
+                    url=f"https://arxiv.org/abs/{stem}v{k}" if stem else None)
+
+
 
 
 # Words that do not count towards a venue's initials ("Conference ON Computer Vision AND …").
@@ -607,20 +1087,18 @@ def _venue_issue(cited: str, canonical: str) -> str | None:
     Two things a record cannot contradict, however different the strings look:
 
     * a **preprint** record. It says where a copy lives, not that the work was never
-      published, so "cited as ICLR, record from arXiv" is not a finding. (The reverse is:
-      cited as a preprint while the record gives a venue.)
+      published, so "cited as ICLR, record from arXiv" is not a finding.
     * a **proceedings series** ("PMLR", "Lecture Notes in Computer Science"), which names
       the volume and not the conference.
+
+    Nor is the reverse a finding — cited as a preprint while the record gives a venue: the
+    preprint is a version of the work, and a citation of any version is right (as for the
+    year). It is a note instead (:func:`_published_version`).
     """
-    if not cited or not canonical:
-        return None
-    verdict = venues.compare_venues(cited, canonical)
-    if verdict in (venues.SAME, venues.UNCOMPARABLE):
-        return None
-    if verdict == venues.UNKNOWN and _unlisted_venues_match(cited, canonical):
+    if not cited or not canonical or not _venues_disagree(cited, canonical):
         return None
     if venues.is_preprint(cited):
-        return f"cited as a preprint, but the record gives a venue: '{_short(canonical)}'"
+        return None  # the preprint of a published work: a note, not a finding
     note = ""
     if venues.is_workshop(canonical) and not venues.is_workshop(cited):
         if venues.venue_ids(cited) & venues.venue_ids(canonical):
@@ -628,9 +1106,24 @@ def _venue_issue(cited: str, canonical: str) -> str | None:
     return f"venue mismatch: cited '{_short(cited)}' vs '{_short(canonical)}'{note}"
 
 
-def _venues_match(cited: str, canonical: str) -> bool:
-    """True unless the two strings name DIFFERENT venues (see :func:`_venue_issue`)."""
-    return _venue_issue(cited, canonical) is None
+_ARXIV_VERSION_RE = re.compile(r"v(\d+)$", re.IGNORECASE)
+
+
+def _venues_disagree(cited: str, canonical: str) -> bool:
+    """The two venue strings name different venues: the alias table says so, or, for a
+    venue it does not list, the general string tests find no likeness."""
+    verdict = venues.compare_venues(cited, canonical)
+    if verdict in (venues.SAME, venues.UNCOMPARABLE):
+        return False
+    return not (verdict == venues.UNKNOWN and _unlisted_venues_match(cited, canonical))
+
+
+def _published_version(cited: str, canonical: str) -> str:
+    """The venue the record gives when the citation names only the preprint ("arXiv
+    preprint arXiv:2501.12948" for DeepSeek-R1, which Nature published) — else ``""``."""
+    if cited and canonical and venues.is_preprint(cited) and _venues_disagree(cited, canonical):
+        return canonical
+    return ""
 
 
 # Organization "authors": a paper credited to an org / "* Team" against a citation
@@ -653,54 +1146,121 @@ def _is_org_author(name: str) -> bool:
     return bool(n) and bool(_ORG_AUTHOR_RE.search(n) or _ORG_SUFFIX_RE.search(n))
 
 
-def _author_issue(claimed: list[str], canonical: list[str]) -> str | None:
-    """Flag a wrong first author or a list that genuinely differs.
+def _author_issues(claimed: list[str], canonical: list[str], raw: str | None = None) -> list[str]:
+    """Compare the cited author list with the record's, in order, by fixed name rules.
 
-    Authors are matched by surname + given-name initial across the whole list, so
-    an abbreviated cited name (``Yang Z``) matches its canonical full form
-    (``Zhengyuan Yang``) — only a different surname or initial is reported. An
-    org-vs-individual first author (``OpenAI`` / ``Qwen Team`` against a listed
-    person) is suppressed: it always "mismatches" by surname but is not an error.
+    Each cited name is looked up on the record by :func:`grounding.names.same_person`
+    (abbreviations, orders and spellings of one name — never a similarity score), and:
+
+    - the first cited author must be the record's first ("first-author mismatch");
+    - the cited authors found on the record must keep the record's order: one cited
+      before another must stand before it on the record ("author order differs");
+    - a record author whom the citation passes over — listed on the record before a name
+      the citation prints after it — is left out ("the citation leaves out …");
+    - a cited name on the record nowhere is reported ("… not on the canonical author
+      list"), or "author list differs substantially" when that is most of the list.
+
+    - a citation that prints the record's first authors and stops, without marking the
+      list as shortened ("et al.", "and others"), is reported as such — when ``raw``, the
+      reference as printed, is given to tell whether it marks it.
+
+    Order is judged as RELATIVE order, so one person missing on either side does not
+    shift everyone after them into an error. A citation may stop early ("et al."): only
+    what it prints is compared. A cited name past the end of the record's list is on the
+    record nowhere, and is reported like any other — an invented co-author appended to a
+    real author list — unless the record has so many authors that its source may have
+    cut the list. Entries of the record that are no person — "Qwen", ":", "DeepSeek-AI"
+    ahead of the people, "OpenAI Josh Achiam" — are cleaned first; an organisation the
+    citation itself names first cannot be aligned with people and ends the comparison.
     """
     claimed = _clean_cited_authors(claimed)
-    canonical = [a for a in (canonical or []) if (a or "").strip()]
-    if not claimed or not canonical:
-        return None
-    if not _same_author(claimed[0], canonical[0]):
-        if _is_org_author(claimed[0]) or _is_org_author(canonical[0]):
-            return None
-        # Hyphenated / multi-part surname variants are the same person:
-        # "Perez-Liebana" vs "Perez Liebana", "Zamfirescu-Pereira" vs "Zamfirescu Pereira".
-        # Re-check with hyphens as spaces — warning-only, so resolution is untouched.
-        if _same_author(claimed[0].replace("-", " "), canonical[0].replace("-", " ")):
-            return None
-        return f"first-author mismatch: cited '{claimed[0]}' vs '{canonical[0]}'"
-    # Exact surname matching is not fit to say a person is missing from a paper: the two
-    # lists spell one author as "Krompaß" / "Krompass", "Köpken" / "Koepken", "Mrkšić" /
-    # "Mrkvsi'c" (an accent command a source failed to decode), "Brooks, T." /
-    # "†. TimBrooks". Replayed over 744 published references, eight of the nine
-    # "invented co-authors" this check named were that. Only a name with no near spelling
-    # anywhere on the canonical list counts.
-    unmatched = [
-        c for c in claimed
-        if not _is_org_author(c) and _name_key(c)[0]
-        and not any(_same_author(c, k) for k in canonical)
-        and not _on_author_list(c, canonical)
+    canonical = _record_people(canonical, claimed)
+    if not claimed or not canonical or _is_org_author(claimed[0]):
+        return []
+    issues: list[str] = []
+    first_wrong = not same_person(claimed[0], canonical[0])
+    if first_wrong:
+        issues.append(f"first-author mismatch: cited '{claimed[0]}' vs '{canonical[0]}'")
+    used: set[int] = set()
+    found: list[tuple[int, str]] = []  # (record position, cited name), in cited order
+    missing: list[str] = []
+    for i, name in enumerate(claimed):
+        if _is_org_author(name):
+            continue
+        at = next((j for j, k in enumerate(canonical) if j not in used and same_person(name, k)), None)
+        if at is None:
+            beyond = i >= len(canonical) and len(canonical) >= _TRUNCATED_RECORD
+            if not beyond and not (i == 0 and first_wrong):  # the first is reported above
+                missing.append(name)
+            continue
+        used.add(at)
+        found.append((at, name))
+    swapped = [
+        f"'{a}' before '{b}'" for (pa, a), (pb, b) in zip(found, found[1:], strict=False) if pb < pa
     ]
-    matched = len(claimed) - len(unmatched)
-    if matched / len(claimed) < 0.5:
-        return "author list differs substantially from the canonical record"
-    # Right first author, invented co-authors: the shape a fabricated or half-remembered
-    # reference most often has, and the one a first-author check plus a 50% overlap bar
-    # lets through (two real names followed by two that are not on the paper pass both).
-    # Reported only when the canonical list is at least as long as the cited one — a
-    # record that carries fewer authors than the citation is truncated, and every name
-    # past its end would "not be on the paper" — and only from two names up, since a
-    # single one is as often a transliteration or a changed surname as an error.
-    if len(unmatched) >= 2 and len(canonical) >= len(claimed):
-        names = ", ".join(f"'{n}'" for n in unmatched[:3]) + (" …" if len(unmatched) > 3 else "")
-        return f"{len(unmatched)} cited authors are not on the canonical author list: {names}"
-    return None
+    if swapped:
+        issues.append(
+            "author order differs from the record: the citation puts " + ", ".join(swapped[:3])
+            + (" …" if len(swapped) > 3 else "") + "; the record has them the other way round"
+        )
+    if found:
+        last = max(p for p, _ in found)
+        # (the record's first author, when the cited first is someone else, is reported above)
+        skipped = [canonical[j] for j in range(last) if j not in used and not (j == 0 and first_wrong)]
+        if skipped and not missing:
+            names = ", ".join(f"'{n}'" for n in skipped[:3]) + (" …" if len(skipped) > 3 else "")
+            issues.append(f"the citation leaves out {len(skipped)} author{'s' if len(skipped) > 1 else ''} the record lists among those it names: {names}")
+    if missing and len(missing) * 2 > len(claimed) and len(claimed) >= 2:
+        issues.append("author list differs substantially from the canonical record")
+    elif missing:
+        names = ", ".join(f"'{n}'" for n in missing[:3]) + (" …" if len(missing) > 3 else "")
+        noun = "cited author is" if len(missing) == 1 else "cited authors are"
+        issues.append(f"{len(missing)} {noun} not on the canonical author list: {names}")
+    people = [n for n in claimed if not _is_org_author(n)]
+    if (
+        raw is not None and not issues and people and len(people) < len(canonical)
+        and [p for p, _ in found] == list(range(len(people)))
+        and not _ET_AL_IN_RAW_RE.search(raw)
+    ):
+        issues.append(
+            f"the citation lists the first {len(people)} of the record's {len(canonical)} authors "
+            "and does not mark the list as shortened (no 'et al.')"
+        )
+    return issues
+
+
+# A record with this many authors may be one its source cut short (OpenAlex lists at most
+# 100); a cited name past its end is then not reported.
+_TRUNCATED_RECORD = 100
+# How a reference marks an author list it shortened.
+_ET_AL_IN_RAW_RE = re.compile(r"(?i)\bet\.?\s*al\b|\band\s+others\b|\bothers\b|\bu\.\s*a\.|\bet\s+alii\b")
+
+
+def _record_people(canonical: list[str], claimed: list[str]) -> list[str]:
+    """The record's author list with what is no person taken out: entries without letters
+    (":"), organisations ("Qwen", "DeepSeek-AI") when the citation names people, and an
+    organisation printed in front of a person's name ("OpenAI Josh Achiam")."""
+    people = not claimed or not _is_org_author(claimed[0])
+    out: list[str] = []
+    for name in canonical or []:
+        name = (name or "").strip()
+        if sum(ch.isalpha() for ch in name) < 2:
+            continue
+        m = _ORG_AUTHOR_RE.match(name)
+        if m and people:
+            rest = name[m.end():].strip(" -:,")
+            if len(rest.split()) >= 2 and not _is_org_author(rest):
+                name = rest  # "OpenAI Josh Achiam" -> "Josh Achiam"
+        if people and _is_org_author(name):
+            continue  # an organisation where the citation names people
+        out.append(name)
+    return out
+
+
+def _author_issue(claimed: list[str], canonical: list[str]) -> str | None:
+    """:func:`_author_issues` joined into one line (``None`` when there is nothing)."""
+    issues = _author_issues(claimed, canonical)
+    return "; ".join(issues) if issues else None
 
 
 # What an author field carries besides the name when a reference was read from a PDF:
@@ -716,6 +1276,8 @@ def _clean_cited_authors(names: list[str]) -> list[str]:
     """The cited author list with everything that is not a name taken out."""
     out: list[str] = []
     for raw in names or []:
+        if author_note(str(raw or "")):
+            continue  # "[Anonymous]" stands where the names belong
         name = _AUTHOR_YEAR_TAIL_RE.sub("", str(raw or ""))
         name = _AUTHOR_MARK_RE.sub("", name).strip(" .,;:")
         name = _AUTHOR_LEAD_RE.sub("", name)
@@ -733,39 +1295,8 @@ def _letters(name: str) -> str:
 
 
 def _on_author_list(cited: str, canonical: list[str]) -> bool:
-    """True when ``cited`` has a near spelling somewhere on the canonical list.
-
-    Loose about SPELLING, because it only ever withdraws the claim that a named person is
-    not an author: a surname within a letter or two of one on the list (a transliterated
-    umlaut, an undecoded accent), or found at the end of a name the record ran together
-    ("†. TimBrooks", "JoyceLee").
-
-    Not loose about WHO: where the record gives the name properly, a contradicting
-    given-name initial is another person. "Li Y" is not "John Li" — and with "Sorelle A",
-    "Zettlemoyer L" and "Weld DS" beside it on a five-author paper, that is exactly the
-    half-invented author list this check exists for.
-    """
-    from rapidfuzz import fuzz  # a core dependency; imported here to keep import cheap
-
-    surname, initial = _name_key(cited)
-    surname = _letters(surname)
-    if not surname:
-        return True  # nothing to tell two people apart by
-    for record in canonical:
-        record_surname, record_initial = _name_key(record)
-        record_surname = _letters(record_surname)
-        if not (record_initial.isascii() and record_initial.isalpha()):
-            record_initial = ""  # "†. TimBrooks": a footnote mark, not an initial
-        if surname == record_surname or (
-            len(surname) >= 4 and fuzz.ratio(surname, record_surname) >= 80
-        ):
-            if not (initial and record_initial and initial != record_initial):
-                return True
-            continue  # this surname, another person
-        whole = _letters(record)
-        if (len(surname) >= 3 and whole.endswith(surname)) or (len(surname) >= 4 and surname in whole):
-            return True
-    return False
+    """True when ``cited`` is one of the people on the canonical list (fixed name rules)."""
+    return any(same_person(cited, k) for k in canonical if (k or "").strip())
 
 
 # ───────────────────────────────────────────────────────────────
@@ -812,13 +1343,16 @@ def _reference_string(record: CitationRecord) -> str:
     """
     c = record.cited_as
     if c.title:
+        # A byline run on after the title ("… online optimization elad hazan ibm") is no
+        # part of what is searched for; the title as printed is still what is compared.
+        title = title_without_byline(c.title, c.authors)
         base = " ".join(
-            p for p in (_join(c.authors), f'"{c.title}"', c.venue or "", str(c.year or "")) if p
+            p for p in (_join_people(c.authors), f'"{title}"', c.venue or "", str(c.year or "")) if p
         ).strip()
     else:
         raw = (c.raw or "").strip()
         base = raw or " ".join(
-            p for p in (_join(c.authors), str(c.year or ""), c.venue or "") if p
+            p for p in (_join_people(c.authors), str(c.year or ""), c.venue or "") if p
         ).strip()
     parts = [base]
     base_lower = base.lower()
@@ -853,12 +1387,19 @@ _INITIALS_TOKEN_RE = re.compile(r"^[A-Z](?:[.\-]?[A-Z]){0,3}\.?$")
 _LETTER_FOLD = str.maketrans({
     "ß": "ss", "ł": "l", "Ł": "L", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe",
     "Œ": "OE", "đ": "d", "Đ": "D", "ı": "i", "þ": "th", "Þ": "Th", "ð": "d",
+    "‐": "-", "‑": "-",  # Unicode hyphens: "El‐Yaniv" is "El-Yaniv"
 })
+
+
+def _is_spacing_accent(ch: str) -> bool:
+    """An accent set as a glyph of its own ("Gutˇa" for "Guţă"), not on its letter."""
+    return unicodedata.category(ch) == "Sk" or 0x02B0 <= ord(ch) <= 0x02FF
 
 
 def _fold(s: str) -> str:
     """Lowercase + strip diacritics, for robust surname/initial comparison."""
-    s = unicodedata.normalize("NFKD", (s or "").translate(_LETTER_FOLD))
+    s = "".join(c for c in (s or "").translate(_LETTER_FOLD) if not _is_spacing_accent(c))
+    s = unicodedata.normalize("NFKD", s)
     return "".join(c for c in s if not unicodedata.combining(c)).lower()
 
 
@@ -885,18 +1426,45 @@ def _name_key(author: str) -> tuple[str, str]:
         return (_fold(m.group(1)), _fold(m.group(2)[:1])) if m else (_fold(toks[0]), "")
     words = [t for t in toks if not _INITIALS_TOKEN_RE.match(t)]
     initials = [t for t in toks if _INITIALS_TOKEN_RE.match(t)]
-    if not words:  # an all-initials fragment ("S. R.") — no surname to key on
+    if not words:
+        # A surname in capitals after dotted initials ("I. J. GOOD") is a surname, not
+        # one more initial; anything else is an all-initials fragment ("S. R.").
+        last = toks[-1]
+        if len(last) >= 2 and not re.search(r"[.\-]", last) and any("." in t for t in toks[:-1]):
+            return (_fold(last), _fold(toks[0][:1]))
         return ("", _fold(initials[0][:1]) if initials else "")
     if len(words) == 1:  # "Surname I[I]" — surname-first (Vancouver)
         return (_fold(words[0]), _fold(initials[0][:1]) if initials else "")
+    # Two or more words: the surname is the last; the given initial is the first token
+    # when that is an initial ("P. Del Moral", "R. Channing Moore" — not "Del", not
+    # "Channing"), the initials after the surname in Vancouver order ("Del Moral P"),
+    # else the first word ("Pierre Del Moral").
+    if initials and _INITIALS_TOKEN_RE.match(toks[0]):
+        return (_fold(words[-1]), _fold(toks[0][:1]))
+    if initials and _INITIALS_TOKEN_RE.match(toks[-1]):
+        return (_fold(words[-1]), _fold(initials[0][:1]))
     return (_fold(words[-1]), _fold(words[0][:1]))  # "First [M] Last" — given-first
 
 
+# Particles a surname may carry as a word of its own or joined to it ("de Groot" and
+# "DeGroot", "van der Berg" and "Vanderberg"). The surname is keyed on its last word, so
+# the joined form has the particle in front of the same letters.
+_SURNAME_PARTICLES = frozenset({
+    "da", "das", "de", "dei", "degli", "del", "dela", "della", "delle", "den", "der",
+    "des", "di", "do", "dos", "du", "la", "le", "ten", "ter", "van", "vande", "vanden",
+    "vander", "von", "vonder", "zu",
+})
+
+
 def _surname_close(a: str, b: str) -> bool:
-    """Surnames equal, or one a prefix of the other (PDF glue / abbreviation)."""
+    """Surnames equal, one a prefix of the other (PDF glue / abbreviation), or one the
+    other with a particle joined in front ("degroot" / "groot")."""
     if not a or not b:
         return False
-    return a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))
+    if a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a))):
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 4 and long_.endswith(short) and long_[: -len(short)] in _SURNAME_PARTICLES
 
 
 _NAME_SUFFIX_RE = re.compile(r"[\s,]+(?:jr|sr|ii|iii|iv)\.?$", re.IGNORECASE)
@@ -908,20 +1476,8 @@ def _name_tokens(author: str) -> frozenset[str]:
 
 
 def _same_author(cited: str, canonical: str) -> bool:
-    """Same person: surnames match and any given-name initials agree.
-
-    Two full names made of the same words in a different order are also one person:
-    sources disagree on whether a family name leads ("Zhang Wei" / "Wei Zhang"), and
-    reading that as a different surname reported a correct citation as a wrong author.
-    """
-    cited = _NAME_SUFFIX_RE.sub("", (cited or "").strip())
-    canonical = _NAME_SUFFIX_RE.sub("", (canonical or "").strip())
-    cs, ci = _name_key(cited)
-    ks, ki = _name_key(canonical)
-    if _surname_close(cs, ks):
-        return ci == ki if (ci and ki) else True
-    ct, kt = _name_tokens(cited), _name_tokens(canonical)
-    return len(ct) >= 2 and ct == kt
+    """Same person, by the fixed name rules of :func:`grounding.names.same_person`."""
+    return same_person(cited, canonical)
 
 
 def _norm(s: str) -> str:
@@ -935,6 +1491,13 @@ def _norm(s: str) -> str:
 
 def _join(authors: list[str]) -> str:
     return ", ".join(a for a in authors if a)
+
+
+def _join_people(authors: list[str]) -> str:
+    """The cited people for the resolver, separated by ";": a name can hold a comma
+    ("Vaswani, A."), and the resolver takes the first author as what precedes the first
+    ";" (:func:`grounding.resolver._ref_lead_author`)."""
+    return "; ".join(a for a in authors if a)
 
 
 def _short(s: str, n: int = 60) -> str:

@@ -146,6 +146,8 @@ class LLMRelevanceJudge:
         self._intro_cache: dict[str, str] = {}  # arXiv stem -> intro text ("" if none)
         self._ft_cache: dict[str, Any] = {}  # full-text key -> FullTextResult
         self._client: Any = None  # lazily-built anthropic client (messages mode)
+        self._no_temperature = False  # the model refused a temperature once: ask without
+        self._sent = threading.local()  # what this thread's last Messages call sent (for the audit)
         # Why the model cannot be reached, once a call has said so (expired login,
         # rejected key, no credit). Set once; every later call then fails at once instead
         # of repeating a request that cannot succeed.
@@ -208,6 +210,8 @@ class LLMRelevanceJudge:
                 grp = groups[ck] = {
                     "evidence": evidence, "members": [], "level": level,
                     "abstract": it.get("abstract") or "", "resolved": it.get("resolved"),
+                    "cited_work": it.get("cited_work") or "", "marker": it.get("marker") or "",
+                    "full_text": bool(it.get("full_text")),
                 }
                 order.append(ck)
             grp["members"].append((idx, it.get("claim_id") or str(idx), it.get("claim") or ""))
@@ -469,28 +473,61 @@ class LLMRelevanceJudge:
         self, chunk: list[tuple[str, dict]]
     ) -> dict[str, dict[str, RelevanceVerdict]]:
         """Judge a chunk of citations in one call: evidence once, a verdict per claim."""
-        payload = [
-            {
-                "cite_key": ck,
-                "evidence": grp["evidence"],
-                "claims": [{"claim_id": cid, "claim": c} for (_i, cid, c) in grp["members"]],
-            }
-            for ck, grp in chunk
-        ]
+        payload = []
+        for ck, grp in chunk:
+            row: dict[str, Any] = {"cite_key": ck}
+            if grp.get("cited_work"):
+                row["cited_work"] = grp["cited_work"]
+            if grp.get("marker"):
+                row["marker"] = grp["marker"]
+            row["evidence"] = grp["evidence"]
+            row["claims"] = [{"claim_id": cid, "claim": c} for (_i, cid, c) in grp["members"]]
+            payload.append(row)
         user = (
             "Judge each citation's claims using ONLY that citation's evidence "
             "text.\n" + json.dumps(payload, ensure_ascii=False)
         )
         # Output is one verdict per CLAIM, so size the cap by total claims in the chunk.
         n_claims = sum(len(grp["members"]) for _ck, grp in chunk)
-        if self.mode == "messages":
-            text = self._run_messages(_GROUP_SYSTEM, user, _max_output_tokens(n_claims))
-        else:
-            import claude_agent_sdk as sdk
+        from .judge_audit import JudgeAudit
 
-            apply_auth(self.settings)  # API key if configured, else the subscription
-            text = asyncio.run(self._run_query(sdk, _GROUP_SYSTEM, user))
-        return _parse_group_verdicts(text)
+        audit = JudgeAudit(_setting(self.settings, "judge_audit_dir", None), {
+            "model": self.model, "transport": self.mode, "system": _GROUP_SYSTEM,
+            "user": user, "max_tokens": _max_output_tokens(n_claims) if self.mode == "messages" else None,
+            # What is asked for; response.json says what was sent (a model that refuses a
+            # temperature is asked without one).
+            "temperature": 0.0 if self.mode == "messages" and not self._no_temperature else None,
+            "evidence": JudgeAudit.evidence_hashes(payload),
+            "scope": "Exact application prompts; excludes SDK-added instructions and credentials.",
+        })
+        try:
+            if self.mode == "messages":
+                text = self._run_messages(_GROUP_SYSTEM, user, _max_output_tokens(n_claims))
+            else:
+                import claude_agent_sdk as sdk
+
+                apply_auth(self.settings)  # API key if configured, else the subscription
+                text = asyncio.run(self._run_query(sdk, _GROUP_SYSTEM, user))
+            audit.write("response.json", {"text": text, "temperature_sent": getattr(self._sent, "temperature", None)})
+            got = _parse_group_verdicts(text)
+        except Exception as exc:
+            # Exception messages can contain provider headers or credentials.
+            audit.write("error.json", {"type": type(exc).__name__})
+            raise
+        # "Searched, not found" is a verdict about a whole text. Given an abstract, an
+        # introduction or a handful of excerpts, the judge has not searched the work, and
+        # the rubric's answer is "inconclusive".
+        for ck, grp in chunk:
+            if grp.get("full_text"):
+                continue
+            for cid, v in (got.get(ck) or {}).items():
+                if v.supports_claim is SupportsClaim.DOES_NOT and v.justification.lower().startswith(NOT_FOUND_BASIS):
+                    got[ck][cid] = RelevanceVerdict(
+                        supports_claim=SupportsClaim.INCONCLUSIVE, priority=v.priority, confidence=v.confidence,
+                        justification=f"not in the text read (not the whole work): {v.justification}",
+                        model_tier=v.model_tier,
+                    )
+        return got
 
     # ── transport: direct Messages API (cheaper per-token path) ───────
     def _run_messages(
@@ -516,13 +553,30 @@ class LLMRelevanceJudge:
             blocks.append(
                 {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}
             )
+        request: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "system": blocks,
+            "messages": [{"role": "user", "content": user}],
+        }
+        # The same evidence and claim should get the same verdict: sample at temperature 0
+        # where the model takes a temperature (one that does not is asked without it, once
+        # told so).
+        if not self._no_temperature:
+            request["temperature"] = 0.0
+        self._sent.temperature = request.get("temperature")
         try:
-            resp = client.messages.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                system=blocks,
-                messages=[{"role": "user", "content": user}],
-            )
+            try:
+                resp = client.messages.create(**request)
+            except Exception as exc:
+                if "temperature" in request and type(exc).__name__ == "BadRequestError" and "temperature" in str(exc).lower():
+                    with self._lock:
+                        self._no_temperature = True
+                    request.pop("temperature")
+                    self._sent.temperature = None
+                    resp = client.messages.create(**request)
+                else:
+                    raise
         except Exception as exc:
             # A rejected key or a forbidden model is not a transient failure.
             if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
@@ -531,6 +585,15 @@ class LLMRelevanceJudge:
         with self._lock:
             self.usage.add(usage_from_message(resp, self.model, "agentic"))
             self.calls += 1
+        if getattr(resp, "stop_reason", None) == "max_tokens":
+            # The permissive parser can salvage complete objects from a truncated
+            # array. They are only a prefix, not a completed judgment of the batch.
+            # Surface a run error instead of accepting that prefix and rejudging
+            # whichever citations happened to fall after the output boundary.
+            raise self._mark_unavailable(
+                f"incomplete Messages API judgment: output token limit ({max_tokens}) reached; "
+                "increase the response allowance or reduce the judgment batch size"
+            )
         return "".join(
             getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"
         )
@@ -631,12 +694,16 @@ def _judgement_options(sdk: Any, system: str, model: str) -> Any:
 # ───────────────────────────────────────────────────────────────
 _GROUP_SYSTEM = (
     "You are a citation RELEVANCE judge. You receive a JSON array of CITATIONS; each "
-    "has a `cite_key`, the retrieved `evidence` text from the cited work (its "
-    "abstract, sometimes plus its introduction or full-text excerpts marked with "
-    "[section] tags), and a list of `claims` (each a `claim_id` + the claim text "
-    "from the citing paper). For EACH claim decide, using ONLY that citation's "
-    "evidence (never prior knowledge), whether the cited work supports THAT specific "
-    "claim. Choose the label by this rubric:\n"
+    "has a `cite_key`, `cited_work` (the work as the citing paper's reference list gives "
+    "it), sometimes a `marker` (how the claim text marks this citation, e.g. [12]), the "
+    "retrieved `evidence` text from the cited work (its abstract, sometimes plus its "
+    "introduction, excerpts marked with [section] tags, or its complete text), and a "
+    "list of `claims` (each a `claim_id` + the claim text from the citing paper). A "
+    "claim may cite several works: judge only what THIS citation is attached to — the "
+    "part of the sentence its marker belongs to, or the part a work like `cited_work` "
+    "would back — not what the other citations in the sentence are there for. For EACH "
+    "claim decide, using ONLY that citation's evidence (never prior knowledge), whether "
+    "the cited work supports THAT specific claim. Choose the label by this rubric:\n"
     "- 'supports': the evidence states or backs the specific claimed fact, result, "
     "or method (do not infer from prior knowledge).\n"
     "- 'partial': the evidence is on-topic and related but weaker or narrower than "
@@ -659,9 +726,12 @@ _GROUP_SYSTEM = (
     "Calibrate to COVERAGE: with only an abstract on an on-topic paper, use "
     "supports/partial if it backs the claim, else 'inconclusive' — do NOT use "
     "'does_not' unless the evidence CONTRADICTS or is clearly OFF-TOPIC. Reserve the "
-    "'searched, not found' does_not for when you actually hold full-text excerpts. In "
-    "the justification state the basis: 'contradicts: …', 'off-topic: cited work is "
-    "about X not Y', or 'searched full-text §A/§B — <claimed result> absent'. "
+    "'searched, not found' does_not for when the evidence is the COMPLETE text of the "
+    "work ([complete text of the cited paper]); excerpts or a first-pages preview are "
+    "not the whole work. For every 'does_not' give `basis`: 'contradicts', 'off_topic' "
+    "or 'not_found_in_full_text', and in the justification quote or name what the basis "
+    "rests on. The label is yours alone: say 'supports' when the evidence backs the "
+    "claim, whatever words your justification uses. "
     "Never guess 'supports'. Classify each claim's "
     "priority: 'obligatory' (the claim depends on this source — a method "
     "used/extended, a baseline, a dataset, a specific result/quote) or 'helpful' "
@@ -670,8 +740,14 @@ _GROUP_SYSTEM = (
     "`cite_key`, with one verdict per claim_id: "
     '[{"cite_key":"...","claims":[{"claim_id":"...",'
     '"supports_claim":"supports|partial|does_not|inconclusive",'
+    '"basis":"contradicts|off_topic|not_found_in_full_text (does_not only)",'
     '"priority":"obligatory|helpful","confidence":0.0-1.0,'
-    '"justification":"one short sentence"}]}]. Output JSON only, no prose.'
+    '"justification":"one short sentence","evidence_quote":"verbatim passage or empty string"}]}]. '
+    'For evidence_quote select a short contiguous passage (about 20–400 characters) from the '
+    'supplied evidence that explains YOUR verdict for this claim. Copy it verbatim; no ellipses, '
+    'paraphrase, or invented text. For absence/insufficient-evidence judgments, use an empty '
+    'string if no particular passage establishes the judgment; do not invent a quotation '
+    'to prove absence. A matching quotation is not itself proof of entailment. Output JSON only, no prose.'
 )
 
 
@@ -719,8 +795,9 @@ def _parallel_map(items: list, fn, max_workers: int) -> list:
 
 
 def _max_output_tokens(n_items: int) -> int:
-    """Output-token cap for a chunk of ``n_items`` (one small JSON object each)."""
-    return min(8192, max(512, 96 * n_items))
+    """Output-token cap for a chunk of ``n_items`` verdicts, with headroom (a cap, not a
+    spend: an answer cut at the cap is rejected, see :meth:`LLMRelevanceJudge._run_messages`)."""
+    return min(16384, max(4096, 256 * n_items))
 
 
 # ───────────────────────────────────────────────────────────────
@@ -818,15 +895,28 @@ _VERDICT_ALIASES = {
 }
 
 
-# A justification that states a clear contradiction (the evidence opposes the
-# claim) must not be softened to "partial"/"supports" — that is a "does not"
-# support. Conservative: only fires on explicit contradiction language, not on
-# mere absence ("does not mention/clarify", which is honest abstention).
+# A justification that affirms a contradiction ("Contradicts: …", "the evidence
+# contradicts the claim") must not be softened to "partial"/"supports" — that is a "does
+# not" support. Only that affirmative wording counts: negated or out-of-scope wording
+# ("nothing contradicts the claim", "does not support the authors' own corollary") once
+# turned a "supports" into "does not support" by a broader keyword rule.
 _CONTRADICTION_RE = re.compile(
-    r"\bcontradict|\bdoes not support\b|\bdo not support\b|\binconsistent with\b"
-    r"|\brefut|\bchronolog|\bthe opposite\b",
+    r"^contradicts\s*:|\bthe evidence contradicts the claim\b",
     re.IGNORECASE,
 )
+
+# What a "does_not" rests on, as the judge names it.
+_DOES_NOT_BASES = {
+    "contradicts": "contradicts",
+    "contradiction": "contradicts",
+    "off_topic": "off-topic",
+    "off-topic": "off-topic",
+    "wrong_object": "off-topic",
+    "not_found_in_full_text": "searched full text, not found",
+    "searched_not_found": "searched full text, not found",
+    "not_found": "searched full text, not found",
+}
+NOT_FOUND_BASIS = "searched full text, not found"
 
 
 def _verdict_from_row(data: dict) -> RelevanceVerdict:
@@ -836,16 +926,19 @@ def _verdict_from_row(data: dict) -> RelevanceVerdict:
     conf = float(conf) if isinstance(conf, int | float) else None
     justification = str(data.get("justification") or "").strip()
     # A clearly-contradictory justification overrides a soft supports/partial label.
-    if sc in (SupportsClaim.SUPPORTS, SupportsClaim.PARTIAL) and _CONTRADICTION_RE.search(
-        justification
-    ):
+    if sc in (SupportsClaim.SUPPORTS, SupportsClaim.PARTIAL) and _CONTRADICTION_RE.search(justification):
         sc = SupportsClaim.DOES_NOT
+    if sc is SupportsClaim.DOES_NOT:
+        basis = _DOES_NOT_BASES.get(str(data.get("basis") or "").strip().lower().replace(" ", "_"))
+        if basis and not justification.lower().startswith(basis):
+            justification = f"{basis}: {justification}" if justification else basis
     return RelevanceVerdict(
         supports_claim=sc,
         priority=pr,
         confidence=conf,
         justification=justification,
         model_tier=ModelTier.JUDGE,
+        evidence_quote=data.get("evidence_quote") if isinstance(data.get("evidence_quote"), str) else "",
     )
 
 

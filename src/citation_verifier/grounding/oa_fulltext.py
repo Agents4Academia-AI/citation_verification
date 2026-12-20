@@ -1,7 +1,7 @@
 """
 grounding/oa_fulltext.py — open-access full-text sources (keyless-first cascade).
 
-Adapted from /home/yyq/prior (author: **Klara Kaleb**) — specifically her
+Adapted from the ``prior`` project (author: **Klara Kaleb**) — specifically her
 ``src/prior/fulltext.py`` open-access cascade. Adapted, NOT copied verbatim:
 
   * The persistent on-disk full-text cache from the original is intentionally

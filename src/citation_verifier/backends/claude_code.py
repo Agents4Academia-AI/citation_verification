@@ -53,7 +53,7 @@ from ..schema import (
     ModelTier,
     Priority,
     SupportsClaim,
-    derive_severity,
+    record_severity,
 )
 from .base import BaseBackend, register
 from .usage import usage_from_result_message
@@ -365,7 +365,8 @@ class ClaudeCodeBackend(BaseBackend):
             "(background / see-also).\n"
             "- metadata_issues (per citation): ONLY genuine mismatches between the "
             "reference string and the resolved record (missing diacritic, wrong "
-            "venue/year, truncated title). Omit if none.\n"
+            "venue, truncated title). Never the year: a work's versions (preprint, "
+            "revisions, published article) carry different years. Omit if none.\n"
             "- notes (per claim): one short sentence justifying the verdict from the "
             "evidence.\n\n"
             "Emit ONE JSON array, exactly one object per input CITATION, echoing its "
@@ -422,7 +423,7 @@ class ClaudeCodeBackend(BaseBackend):
         out: list[CitationRecord] = []
         for grp in chunk:
             cit = by_key.get(grp.cite_key) or {}
-            extra_meta = _coerce_str_list(cit.get("metadata_issues"))
+            extra_meta = _without_year_issues(_coerce_str_list(cit.get("metadata_issues")))
             verdicts = {
                 str(cv.get("claim_id") or "").strip(): cv
                 for cv in (cit.get("claims") or [])
@@ -442,9 +443,7 @@ class ClaudeCodeBackend(BaseBackend):
                     stub.evidence = _add_abstract_evidence(stub.evidence, stub.resolved, grp.evidence)
                 stub.paper_id = stub.paper_id or source.paper_id
                 stub.model_tier = ModelTier.JUDGE.value
-                stub.severity = derive_severity(
-                    Exists(stub.exists), SupportsClaim(stub.supports_claim), Priority(stub.priority)
-                ).value
+                stub.severity = record_severity(stub).value
                 out.append(stub)
         return out
 
@@ -455,7 +454,7 @@ class ClaudeCodeBackend(BaseBackend):
         ).value
         rec.priority = _coerce_enum(Priority, row.get("priority"), Priority(rec.priority)).value
 
-        extra = _coerce_str_list(row.get("metadata_issues"))
+        extra = _without_year_issues(_coerce_str_list(row.get("metadata_issues")))
         if extra:
             rec.metadata_issues = _dedupe_keep_order(list(rec.metadata_issues) + extra)
 
@@ -486,9 +485,7 @@ class ClaudeCodeBackend(BaseBackend):
         stub.supports_claim = SupportsClaim.INCONCLUSIVE.value
         stub.model_tier = ModelTier.JUDGE.value
         stub.error = (stub.error + "; " if stub.error else "") + reason
-        stub.severity = derive_severity(
-            Exists(stub.exists), SupportsClaim.INCONCLUSIVE, Priority(stub.priority)
-        ).value
+        stub.severity = record_severity(stub).value
         return stub
 
 
@@ -583,6 +580,18 @@ def _coerce_str_list(v: Any) -> list[str]:
     if isinstance(v, str) and v.strip():
         return [v.strip()]
     return []
+
+
+# A model-added issue about the year alone: "year mismatch: cited 2020 vs 2021", "wrong
+# year (2019; the record says 2020)". Years are not reported — a work's versions carry
+# different years (docs/matching-rules.md §6) — so these are dropped, whatever the prompt
+# said. An issue that is also about the title, the authors or the venue is kept.
+_YEAR_RE = re.compile(r"(?i)\byears?\b")
+_OTHER_FIELD_RE = re.compile(r"(?i)\b(?:title|authors?|venue|journal|conference|doi|arxiv|url)\b")
+
+
+def _without_year_issues(issues: list[str]) -> list[str]:
+    return [i for i in issues if not (_YEAR_RE.search(i) and not _OTHER_FIELD_RE.search(i))]
 
 
 def _dedupe_keep_order(items: list[str]) -> list[str]:

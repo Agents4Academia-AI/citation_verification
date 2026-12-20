@@ -30,7 +30,7 @@ Each pair flows through a deterministic pipeline:
 arXiv id/URL · PDF (local file or URL) · LaTeX source .zip/.tar.gz
   → ingest       → PaperSource (paper_id, work_dir, tex_available?)
   → extract      → LaTeX .bbl/.bib + \cite sites (PDF fallback) → record stubs
-  → correctness  → resolve DOI > arXiv-id > fuzzy-title; validate URL → exists, metadata_issues
+  → correctness  → resolve DOI > arXiv-id > title (fixed rules); validate URL → exists, metadata_issues
   → relevance    → judge the claim against the retrieved abstract / full text → supports_claim, priority
   → tables       → each ✓/✗ of a related-work comparison table vs. the paper its row cites
   → render       → the SKILL.md table + report.json (+ tables.json) under papers/<paper_id>/
@@ -243,3 +243,21 @@ Everything else hangs off those seams — `ingest` · `extract/` · `grounding/`
   to `main`, it's the Discord bot's deployment branch and must stay green
   (`make smoke`). Modules communicate **only** via the frozen schema on disk.
 - Python 3.11+. Secrets only in a gitignored `.env`.
+
+### Inspecting citation-judge evidence
+
+With `JUDGE_AUDIT=1`, `agentic` runs save `judge-audit/<call-id>/request.json` and
+`response.json` inside the run output directory (`JUDGE_AUDIT_DIR` sets another place).
+Each request contains the exact application system and user prompts, model, transport,
+the temperature asked for, claim IDs, and SHA-256 hashes of the supplied evidence; the
+response records the text returned and the temperature actually sent. Each retry and
+escalation has a separate call directory. Requests are saved before the model call. A
+failed call saves an error type; an unfinished call can have only its request file.
+This covers prose citation judging, not table or reference-resolution calls.
+
+The short quotation in `report.json` is a display excerpt, not a complete record of the
+evidence sent to the judge; use the audit files to inspect that input. SDK-added
+instructions and transport headers are outside this record. Credentials are never
+included. The files contain manuscript passages and cited source text, so keep them
+with the run's private artifacts (owner-only permissions) and out of shared result
+packages. Direct `LLMRelevanceJudge` callers can set `Settings(judge_audit_dir=...)`.

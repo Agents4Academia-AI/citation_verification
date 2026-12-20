@@ -58,9 +58,16 @@ _ABBREVIATIONS = frozenset(
 )
 _DOTTED_ABBREVIATION_RE = re.compile(r"^(?:[A-Za-z]\.)+[A-Za-z]$")  # e.g / i.e / U.S / w.r.t
 
-# A candidate end: the stop, any closing quotes/brackets, the white space, and what opens
-# the next sentence. Group 1 spans the white space (the next sentence starts at its end).
-_END_RE = re.compile(r"[.!?][\"'”’)\]]*(\s+)(?=[A-Z\"“‘'(\[\\])")
+# A citation marker that can follow a sentence's full stop: "[12]", "[3, 7–9]", "\\cite{…}".
+_MARK = r"(?:\[\d{1,3}(?:\s*[,;–—-]\s*\d{1,3})*\]|\\cite[a-zA-Z]*\*?(?:\[[^\]]*\])*\{[^}]*\})"
+# A candidate end: the stop, any closing quotes/brackets, the citation markers set after
+# the stop ("…in NLP. [12] We study …", "…in NLP.[12] We …" — they cite the sentence they
+# follow, not the one after them), the white space, and what opens the next sentence.
+# Group 1 spans the white space (the next sentence starts at its end). A marker followed
+# by a lowercase word opens the next sentence ("[12] showed that …") and is left to it.
+_END_RE = re.compile(
+    rf"[.!?][\"'”’)\]]*(?:[ \t~]*{_MARK}(?:[ \t~,]*{_MARK})*)?(\s+)(?=[A-Z\"“‘'(\[\\])"
+)
 _PARAGRAPH_RE = re.compile(r"\n[ \t\r\f\v]*\n\s*")
 _CLAUSE_RE = re.compile(r"(?:[;:]|\s[—–]|\s--)\s+")
 _PAREN_REACH = 250  # a parenthesis open longer than this is a stray, not an aside
@@ -203,7 +210,14 @@ def _ends_sentence(text: str, m: re.Match[str], lo: int, hi: int) -> bool:
             return False
         if len(word) == 1 and word.isupper():  # an initial: "D. P. Kingma"
             return False
+        # A year in parentheses opens no sentence: the stop closes the author half of a
+        # narrative citation — "Anon. (2013) analyze …", "Smith Jr. (2020) show …".
+        if _CITED_YEAR_RE.match(text, m.end(1)):
+            return False
     return not _inside_parenthesis(text, stop, lo, hi)
+
+
+_CITED_YEAR_RE = re.compile(r"\((?:19|20)\d{2}[a-z]?\s*[),;]")
 
 
 def _inside_parenthesis(text: str, at: int, lo: int, hi: int) -> bool:

@@ -20,7 +20,6 @@ from .paper_lookup import (
     lookup_paper,
     search_arxiv,
     search_crossref,
-    search_dblp,
     search_openalex,
     search_semantic_scholar,
     validate_url,
@@ -34,7 +33,6 @@ __all__ = [
     "validate_url",
     "search_crossref",
     "search_arxiv",
-    "search_dblp",
     "search_semantic_scholar",
     "search_openalex",
 ]

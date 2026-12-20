@@ -59,6 +59,7 @@ def test_author_issue_clears_abbreviations_but_keeps_real_mismatch():
 
 def test_fill_correctness_verifies_live_url_as_direct_url(monkeypatch):
     import citation_verifier.grounding.url_validate as uv
+    import citation_verifier.grounding.web_lookup as wl
     from citation_verifier.schema import Exists, MatchMethod
     from citation_verifier.stages.correctness import fill_correctness
 
@@ -68,12 +69,18 @@ def test_fill_correctness_verifies_live_url_as_direct_url(monkeypatch):
         uv, "validate_citation_url",
         lambda raw, github_token=None: uv.UrlCheck(url=raw, status="live", http=200, method="github_api"),
     )
-    # No structured match -> falls back to direct-URL verification -> exists=yes.
+    monkeypatch.setattr(wl, "_fetch_page", lambda url: "<title>GitHub - ganler/code-r1: Reproducing R1</title>")
+    # No structured match -> the cited repository is read: it is the one the title names.
     out = fill_correctness(rec, resolver=_fake_resolver(None))
     assert _val(out.exists) == Exists.YES.value
     assert _val(out.resolved.match_method) == MatchMethod.DIRECT_URL.value
     assert out.resolved.source == "url" and out.resolved.url_valid is True
-    assert not out.metadata_issues
+    # The page states no authors: none are copied in from the citation, and the cited
+    # authors and year are reported as unchecked — a real repository vouches for neither.
+    assert out.resolved.authors == []
+    assert out.metadata_issues == [
+        "the cited authors and year could not be checked: the work was found only as the cited page, which states none"
+    ]
 
 
 def test_fill_correctness_blocked_url_abstains_with_actionable_reason(monkeypatch):
@@ -173,16 +180,20 @@ def test_reject_bad_fuzzy_match_rules():
         MatchMethod.FUZZY_TITLE,
     )
     assert reject(cited, sametitle) is None
-    # author matches (abbreviated form), candidate title contained -> trusted
+    # the same first author does not make a merely similar title the cited one:
+    # "Systematic Review" is not "AI-powered chatbots for healthcare: A systematic review"
     au_ok = _resolved(["V Naidoo"], "Systematic Review", 2017, MatchMethod.FUZZY_TITLE)
-    assert reject(cited, au_ok) is None
-    # no cited first author to anchor on (candidate has authors) -> not rejected here
-    assert reject(_rec([], "t", 2021), both) is None
+    assert reject(cited, au_ok)
+    # …while the cited title is, whatever the year
+    assert reject(cited, sametitle.model_copy(update={"authors": ["V Naidoo"], "year": 2016})) is None
+    # no cited authors: only the cited title itself identifies the work
+    assert reject(_rec([], "t", 2021), both)
+    assert reject(_rec([], "Systematic review", 2017), both) is None
+    assert reject(_rec([], "Systematic review", 2009), both)  # the title, but years apart
 
     # Real false-positives from the 6514 / 13781 reports must now reject:
     # Sutton & Barto textbook (1998) mis-resolved to a 1992 chapter — the FIRST AUTHOR
-    # MATCHES, but the 6-year gap + diverging titles ("volume" vs "challenge") mark a
-    # different work. (The old author-confirmed short-circuit let this through.)
+    # MATCHES, but the titles are not one title.
     sutton = _rec(["Richard S Sutton", "Andrew G Barto"],
                   "Reinforcement learning: An introduction, volume 1", 1998)
     chapter = _resolved(["Richard S. Sutton"],
@@ -251,7 +262,7 @@ def test_reject_fuzzy_short_title_url_and_divergence():
     # short cited title + wrong author -> coincidental substring (o3-mini in a pneumonia paper)
     assert R(C("OpenAI o3-mini", ["OpenAI"], 2025),
              V("Performance analysis of LLMs in clinical treatment of pneumonia", ["Zhiwu Lin"], 2025))
-    # URL/release citation + wrong author -> the URL is the real anchor (Genie 2)
+    # URL/release citation + wrong author + another title -> another work (Genie 2)
     assert R(C("Genie 2: A large-scale foundation world model", ["J Parker-Holder"], 2024, url="https://deepmind"),
              V("The Mathematics of Genie 2: A Large-Scale Foundation World Model", ["Miquel Noguer I Alonso"], 2025))
     # wrong author + diverging titles with only a 1-yr gap (wu2024 -> wrong video paper)

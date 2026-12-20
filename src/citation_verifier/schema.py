@@ -78,8 +78,8 @@ class Severity(str, Enum):
     per-row table column).
 
     May be judged by the model OR derived deterministically from
-    ``(exists, supports_claim, priority)`` via :func:`derive_severity`
-    (see docs/DECISIONS.md). The schema permits either; the field records
+    ``(exists, supports_claim, priority)`` and the record's metadata findings via
+    :func:`derive_severity` / :func:`record_severity` (see docs/DECISIONS.md). The schema permits either; the field records
     whichever was used.
     """
 
@@ -284,15 +284,29 @@ def derive_severity(
     exists: Exists | str,
     supports_claim: SupportsClaim | str,
     priority: Priority | str,
+    *,
+    metadata_trouble: bool = False,
+    not_found_after_full_search: bool = False,
 ) -> Severity:
-    """Map the three judged axes to a severity (reproducible, agent/gold-agreeing).
+    """Map the judged axes to a severity (reproducible, agent/gold-agreeing).
+
+    The two keyword flags carry what the correctness stage found beyond the three enum
+    axes; both default to False, so a caller passing only the axes gets the rules it
+    always had. :func:`record_severity` reads them off a record.
 
     Rules (highest wins):
       - fabricated (exists=no)                                  -> high
       - obligatory cite that does_not support                  -> high
+      - not found after every source answered                  -> medium
       - obligatory cite with metadata/partial trouble          -> medium
-      - helpful cite that is wrong/partial, or any unresolved/inconclusive  -> low
+      - helpful cite that is wrong/partial or has metadata trouble,
+        or any other unresolved/inconclusive                   -> low
       - everything clean                                       -> ok
+
+    ``metadata_trouble``: the record was found and the citation disagrees with it (wrong
+    authors, year, title, an identifier naming another work …). ``not_found_after_full_search``:
+    the reference is unresolved although every source asked did answer — the strongest
+    hint short of a web search that it was invented (one a rate-limited run cannot give).
     """
     ex = Exists(exists)
     sc = SupportsClaim(supports_claim)
@@ -302,7 +316,9 @@ def derive_severity(
         return Severity.HIGH
     if pr is Priority.OBLIGATORY and sc is SupportsClaim.DOES_NOT:
         return Severity.HIGH
-    if pr is Priority.OBLIGATORY and sc is SupportsClaim.PARTIAL:
+    if ex is Exists.UNRESOLVED and not_found_after_full_search:
+        return Severity.MEDIUM
+    if pr is Priority.OBLIGATORY and (sc is SupportsClaim.PARTIAL or (ex is Exists.YES and metadata_trouble)):
         return Severity.MEDIUM
     if sc is SupportsClaim.DOES_NOT:  # helpful cite that does not support
         return Severity.LOW
@@ -310,7 +326,34 @@ def derive_severity(
         return Severity.LOW
     if sc is SupportsClaim.PARTIAL:  # helpful + partial
         return Severity.LOW
+    if ex is Exists.YES and metadata_trouble:  # helpful cite with wrong metadata
+        return Severity.LOW
     return Severity.OK
+
+
+# How the correctness stage says a lookup did not finish (a source did not answer, or the
+# cited URL refused to be read): an unresolved reference with one of these was not looked
+# for everywhere, and its absence says nothing.
+INCOMPLETE_LOOKUP_PREFIXES = ("lookup incomplete", "url access blocked", "no reference string")
+
+
+def record_severity(record: CitationRecord) -> Severity:
+    """:func:`derive_severity` for a record, with its metadata findings taken into account.
+
+    A found reference has metadata trouble when ``metadata_issues`` is non-empty. An
+    unresolved one counts as not found after a full search when none of its notes says
+    the lookup was incomplete (:data:`INCOMPLETE_LOOKUP_PREFIXES`).
+    """
+    ex = Exists(record.exists)
+    issues = [str(i) for i in record.metadata_issues or []]
+    incomplete = any(i.startswith(INCOMPLETE_LOOKUP_PREFIXES) for i in issues)
+    return derive_severity(
+        record.exists,
+        record.supports_claim,
+        record.priority,
+        metadata_trouble=ex is Exists.YES and bool(issues),
+        not_found_after_full_search=ex is Exists.UNRESOLVED and not incomplete and record.error is None,
+    )
 
 
 # ───────────────────────────────────────────────────────────────

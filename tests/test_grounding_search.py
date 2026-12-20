@@ -9,23 +9,9 @@ from __future__ import annotations
 from citation_verifier.grounding import paper_lookup
 from citation_verifier.grounding.resolver import (
     MultiSourceResolver,
-    _first_author,
-    _should_search_arxiv,
-    _should_search_dblp,
+    _query_title,
     _title_tokens_contradict,
 )
-
-
-def test_first_author_surname_both_orders():
-    # surname-first ("Vaswani A, …") and given-first ("Ashish Vaswani, …")
-    assert _first_author("Vaswani A, Shazeer N, Parmar N. Attention is all you need") == "Vaswani"
-    assert _first_author("Ashish Vaswani, Noam Shazeer. Attention is all you need") == "Vaswani"
-    assert _first_author("Radford A, Wu J, Child R. Language models …") == "Radford"
-
-
-def test_first_author_empty_when_nothing_usable():
-    assert _first_author("") == ""
-    assert _first_author("1996. p. 8-14.") == ""
 
 
 def test_title_token_gate_rejects_missing_version_tokens():
@@ -34,50 +20,65 @@ def test_title_token_gate_rejects_missing_version_tokens():
     assert not _title_tokens_contradict(ref, "OpenAI o3 and o4-mini System Card")
 
 
-def test_title_query_steps_fall_back_to_title_only_after_author_constraint():
+def _steps(ref: str) -> list[tuple[str, tuple]]:
+    return [(fn.__name__, args) for fn, args in MultiSourceResolver(validate_urls=False)._title_query_steps(ref)]
+
+
+def test_title_tier_asks_every_index_once_by_the_title_alone():
+    # One query per index, in a fixed order, with no author and no year: an author or a
+    # year added to the query is a second form of the same search.
     ref = 'Radford, Alec, Wu, Jeffrey. "Language models are unsupervised multitask learners". 2019'
-    steps = MultiSourceResolver(validate_urls=False)._title_query_steps(ref)
-    names_args = [(fn.__name__, args) for fn, args in steps]
-
-    assert (
-        "search_arxiv_by_title",
-        ("Language models are unsupervised multitask learners", 4, "Radford"),
-    ) in names_args
-    assert (
-        "search_arxiv_by_title",
-        ("Language models are unsupervised multitask learners", 4, None),
-    ) in names_args
-    assert (
-        "search_crossref_by_fields",
-        ("Language models are unsupervised multitask learners", None, 4),
-    ) in names_args
-    assert names_args.index(
-        (
-            "search_crossref_by_fields",
-            ("Language models are unsupervised multitask learners", "Radford", 4),
-        )
-    ) < names_args.index(
-        (
-            "search_arxiv_by_title",
-            ("Language models are unsupervised multitask learners", 4, "Radford"),
-        )
-    )
+    t = "Language models are unsupervised multitask learners"
+    assert _steps(ref) == [
+        ("search_semantic_scholar_match", (t,)),
+        ("search_crossref_by_fields", (t, None, 4)),
+        ("search_arxiv_by_title", (t, 4, None)),
+        ("search_openalex_by_title", (t, None, None, 4, None)),
+        ("search_openreview", (t, 4)),
+    ]
 
 
-def test_source_routing_skips_slow_arxiv_for_old_non_preprint_refs():
+def test_every_reference_asks_arxiv_whatever_its_words():
+    # No routing by the reference's vocabulary or year: it skipped arXiv for papers it holds.
     old_ref = "Colby KM, Hilf FD. Parry, the paranoid computer program. 1972."
-    assert not _should_search_arxiv(old_ref)
-    steps = MultiSourceResolver(validate_urls=False)._title_query_steps(old_ref)
-    assert all(fn is not paper_lookup.search_arxiv_by_title for fn, _ in steps)
+    assert "search_arxiv_by_title" in [name for name, _ in _steps(old_ref)]
 
 
-def test_source_routing_keeps_arxiv_and_dblp_for_modern_ml_refs():
-    ref = "Radford A, Wu J. Language models are unsupervised multitask learners. 2019."
-    assert _should_search_arxiv(ref)
-    assert _should_search_dblp(ref)
-    sources = MultiSourceResolver(validate_urls=False)._broad_sources(ref)
-    assert paper_lookup.SOURCE_ARXIV in sources
-    assert paper_lookup.SOURCE_DBLP in sources
+def test_a_book_also_asks_open_library_by_title_alone():
+    ref = 'Bishop, C. M. "Pattern recognition and machine learning". Springer 2006'
+    steps = _steps(ref)
+    assert ("search_openlibrary", ("Pattern recognition and machine learning", None, None, 4)) in steps
+    assert [name for name, _ in steps][-1] == "search_openreview"
+
+
+def test_a_colon_title_is_asked_by_its_subtitle_except_at_semantic_scholar():
+    # S2's /match compares whole titles: asked by the subtitle it does not find a record
+    # that has the main title. The other indexes are asked by the subtitle, so a prefix the
+    # record lacks costs nothing.
+    ref = 'Key, D. "I speak, you verify: Toward trustworthy neural program synthesis" 2022'
+    steps = dict(_steps(ref))
+    assert steps["search_semantic_scholar_match"] == ("I speak, you verify: Toward trustworthy neural program synthesis",)
+    assert steps["search_crossref_by_fields"][0] == "Toward trustworthy neural program synthesis"
+    assert steps["search_arxiv_by_title"][0] == "Toward trustworthy neural program synthesis"
+    assert steps["search_openalex_by_title"][0] == "Toward trustworthy neural program synthesis"
+    assert steps["search_openreview"][0] == "Toward trustworthy neural program synthesis"
+
+
+def test_query_title_keeps_the_whole_title_for_a_short_or_shorter_subtitle():
+    assert _query_title("A plain title with no colon") == "A plain title with no colon"
+    # Under three words, or shorter than the main title: the subtitle names many works.
+    t = "A tutorial on particle filtering and smoothing: Fifteen years later"
+    assert _query_title(t) == t
+    assert _query_title("Llemma: An open language model for mathematics") == "An open language model for mathematics"
+    assert _query_title("Deep learning: a review") == "Deep learning: a review"
+
+
+def test_no_broad_or_dblp_search_is_left():
+    # The whole-reference search found nothing the title missed; DBLP serves a bot-check
+    # page to this deployment's network on every request.
+    r = MultiSourceResolver(validate_urls=False)
+    assert not hasattr(r, "_broad_candidates")
+    assert not hasattr(paper_lookup, "search_dblp")
 
 
 def test_search_functions_guard_empty_input_without_network():

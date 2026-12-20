@@ -26,7 +26,7 @@ the claim they're attached to.
 **Never decide correctness from memory.** An LLM "remembering" that a paper
 exists is exactly the failure mode you are here to catch. Every statement about
 whether a paper is real, and about its authors / venue / year, MUST be grounded
-in a `lookup_paper` result (Crossref / arXiv / DBLP, optionally Semantic Scholar
+in a `lookup_paper` result (Crossref / arXiv, optionally Semantic Scholar
 / OpenAlex) or a web result you actually retrieved. If you cannot verify
 something, label it `unresolved` — never guess. A web hit alone never upgrades
 `unresolved -> yes` without a corroborating structured record — with one exception: a
@@ -70,16 +70,19 @@ citation like any record's; never copied from the citation.
 For each reference decide **Exists?** = `yes` / `no` / `unresolved`, then list
 **metadata issues** by comparing claimed vs. canonical:
 
-- **Exists = no** — no strong title match in Crossref, arXiv, DBLP, or on the
+- **Exists = no** — no strong title match in Crossref, arXiv, Semantic Scholar, OpenAlex, or on the
   web. This is the most serious finding (likely fabricated or hallucinated).
   State where you looked.
 - **Author errors** — wrong first author, missing/extra authors, misspellings,
   wrong "et al." attribution.
 - **Venue errors** — wrong conference/journal; or cited as a formal publication
-  when it is only an arXiv preprint (or vice-versa); citing a workshop as the
-  main conference.
-- **Year errors** — any mismatch. Watch the common arXiv-vs-published year gap,
-  and ignore mirror/repost DOIs that show a much later year than the original.
+  when it is only an arXiv preprint; citing a workshop as the main conference.
+  Citing the arXiv preprint of a work that was later published is right (a
+  version of the work) — a note, not an error.
+- **Year** — not reported, except a year in the future. A work's versions
+  (preprint, revisions, published article, reprint) carry different years and a
+  citation of any of them is right; the year only helps pick, among records of one
+  title, the one dated as cited.
 - **Wrong-paper** — the title/DOI cited resolves to a *different* paper than the
   one the claim clearly intends.
 - Cross-check sources: if Crossref and arXiv disagree, prefer the
@@ -154,9 +157,10 @@ Then the table — exactly these columns:
   No severity word here; it carries only the explanation and any link.
 
 Severity is still computed (`high` / `medium` / `low` / `ok`, **derived
-deterministically** from `(exists, supports_claim, priority)` by
-`derive_severity()` — see `docs/DECISIONS.md`) but is surfaced only in the
-Summary, not as a per-row column.
+deterministically** from `(exists, supports_claim, priority)` plus the metadata
+findings and whether a not-found reference was searched for everywhere, by
+`record_severity()` / `derive_severity()` — see `docs/DECISIONS.md` §4) but is
+surfaced only in the Summary, not as a per-row column.
 
 Then a **Summary**: counts of references checked, not-found, metadata errors,
 relevance problems; and a short **Fix before submission** list of the

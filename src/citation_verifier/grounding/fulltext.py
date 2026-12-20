@@ -289,7 +289,7 @@ _TEX_MIN_CHARS = 500  # below this the LaTeX source is too thin; try the PDF
 def _arxiv_stem(arxiv_id: str | None) -> str:
     """Normalize an arXiv id to its version-less stem ('1706.03762v5' -> '1706.03762')."""
     m = re.search(r"(\d{4}\.\d{4,5}|[a-z\-]+/\d{7})", (arxiv_id or "").lower())
-    return m.group(1).split("v")[0] if m else ""
+    return m.group(1) if m else ""  # the pattern stops before any version
 
 
 def _extract_tex_from_eprint(data: bytes) -> str:

@@ -35,7 +35,7 @@ from ..schema import (
     ModelTier,
     Priority,
     SupportsClaim,
-    derive_severity,
+    record_severity,
 )
 from .base import BaseBackend, register
 from .usage import estimate_tokens, record_tier_usage
@@ -146,7 +146,7 @@ class AgenticBackend(BaseBackend):
 
         # Deterministic severity for every record (never judged).
         for rec in result.records:
-            rec.severity = derive_severity(_exists(rec), _supports(rec), _priority(rec)).value
+            rec.severity = record_severity(rec).value
         self._stamp_paper_id(result.records, source.paper_id)
         return result
 

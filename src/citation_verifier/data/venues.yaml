@@ -705,6 +705,27 @@ venues:
   ResearchSquare:
     kind: preprint
     names: [Research Square]
+  # Repositories that hold a copy of anything deposited — a dataset, software, a paper
+  # published elsewhere: an index naming one as the "venue" says where a copy lives.
+  Zenodo:
+    kind: preprint
+    acronyms: [Zenodo, ZENODO, zenodo]
+  figshare:
+    kind: preprint
+    acronyms: [figshare, Figshare, FigShare]
+  OSF:
+    kind: preprint
+    acronyms: [OSF]
+    names: [OSF Preprints, Open Science Framework]
+  HAL:
+    kind: preprint
+    names: [HAL open science, Archive ouverte HAL]
+  ResearchGate:
+    kind: preprint
+    acronyms: [ResearchGate]
+  PreprintsOrg:
+    kind: preprint
+    names: [Preprints.org]
 
   # ── proceedings series / hosts (name the volume, not the venue) ──────────
   PMLR:

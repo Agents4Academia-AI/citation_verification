@@ -155,14 +155,16 @@ def test_a_workshop_cited_as_the_conference_is_reported_as_that():
     assert not V.is_workshop("PKDD/ECML Workshops")
 
 
-def test_cited_as_a_preprint_when_the_record_gives_a_venue():
+def test_cited_as_a_preprint_when_the_record_gives_a_venue_is_a_note():
+    # The preprint is a version of the work; a citation of any version is right.
     for canonical in (
         "Computer Vision and Pattern Recognition",       # a venue the table knows
         "Proceedings of Machine Learning Research",      # a printed volume
         "Alexa Prize Proceedings",                       # a venue the table has never heard of
     ):
-        issue = C._venue_issue("arXiv preprint arXiv:1512.03385", canonical)
-        assert issue and issue.startswith("cited as a preprint"), canonical
+        assert C._venue_issue("arXiv preprint arXiv:1512.03385", canonical) is None, canonical
+        assert C._published_version("arXiv preprint arXiv:1512.03385", canonical) == canonical
+    assert C._published_version("CVPR", "Computer Vision and Pattern Recognition") == ""
     assert C._venue_issue("arXiv preprint arXiv:1512.03385", "arXiv (preprint)") is None
     assert C._venue_issue("arXiv", "bioRxiv") is None    # two hosts of one paper
 
@@ -180,10 +182,21 @@ def test_venues_the_table_does_not_list_fall_back_to_the_general_rules():
         assert C._venue_issue(cited, canonical) is None, (cited, canonical)
     for cited, canonical in [
         ("Journal of Obscure Results", "International Conference on Machine Learning"),
-        ("Addison-Wesley Press", "Science"),
+        ("Journal of Applied Widgetry", "Science"),
         ("New Media & Society", "Medical Image Analysis"),
+        ("Neural Computation, MIT Press", "Medical Image Analysis"),  # a journal, then its publisher
     ]:
         assert C._venue_issue(cited, canonical).startswith("venue mismatch"), (cited, canonical)
+
+
+def test_a_book_publisher_and_a_repository_contradict_no_venue():
+    # A book cited by its publisher: an index's journal record for it is a review of the
+    # book (OpenAlex files the IEEE TNN review of Sutton and Barto as the book).
+    for cited in ("MIT press Cambridge", "Addison-Wesley Press", "Cambridge University Press, 2009"):
+        assert C._venue_issue(cited, "IEEE Transactions on Neural Networks") is None, cited
+    # A repository holds a copy; it is no venue.
+    for where in ("Zenodo (CERN European Organization for Nuclear Research)", "figshare", "OSF Preprints"):
+        assert C._venue_issue("arXiv preprint arXiv:2501.03262", where) is None, where
 
 
 def test_abbreviation_alignment_is_word_by_word():

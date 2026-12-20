@@ -8,13 +8,12 @@ caller the *canonical* record(s) to compare against:
 
   - Crossref  (api.crossref.org)        -> journals, conferences, books, DOIs
   - arXiv     (export.arxiv.org)        -> preprints
-  - DBLP      (dblp.org/search/publ/api)-> CS publications (strong author/venue)
   - Semantic Scholar (api.semanticscholar.org)  -> abstracts, optional, keyed
   - OpenAlex  (api.openalex.org)        -> broad coverage, optional, keyed
 
 Design contract (frozen by the architect):
 
-  - The **stdlib floor** (Crossref + arXiv + DBLP) uses ONLY ``urllib``/``xml``
+  - The **stdlib floor** (Crossref + arXiv) uses ONLY ``urllib``/``xml``
     from the standard library, so it imports and runs without ``requests`` and
     degrades to ``{found: 0, ...}`` offline.
   - The **optional sources** (Semantic Scholar, OpenAlex) speak HTTP via the
@@ -83,10 +82,8 @@ _HOST_MIN_INTERVAL: dict[str, float] = {
     # Semantic Scholar's keyless pool is ~1 req/s shared; pace it so a batch of
     # title-match lookups doesn't 429. A key (S2_API_KEY) raises the real limit.
     "api.semanticscholar.org": _env_float("S2_MIN_INTERVAL_SECONDS", 1.1),
-    # DBLP throttles aggressively (429 + temporary IP blocks) under bursts; pace it
-    # so the concurrent correctness pass fetches every CS ref instead of dropping
-    # the tail. OpenAlex's polite pool is lenient (~10 req/s) — a gentle pace only.
-    "dblp.org": _env_float("DBLP_MIN_INTERVAL_SECONDS", 1.5),
+    # OpenAlex's polite pool is lenient (~10 req/s) — a gentle pace only. Its daily
+    # budget is not: a search costs 10 credits of the key's 10,000 a day.
     "api.openalex.org": _env_float("OPENALEX_MIN_INTERVAL_SECONDS", 0.2),
     # Open Library and OpenReview publish no hard limit; both ask callers to be gentle.
     "openlibrary.org": _env_float("OPENLIBRARY_MIN_INTERVAL_SECONDS", 1.0),
@@ -122,6 +119,12 @@ def failures() -> list[str]:
     return list(dict.fromkeys(getattr(_failure_log, "hosts", [])))
 
 
+def failure_count() -> int:
+    """How many failed requests this thread has recorded since the last reset — read
+    before and after a call to tell whether that call heard from its source."""
+    return len(getattr(_failure_log, "hosts", None) or [])
+
+
 def _record_failure(host: str) -> None:
     hosts = getattr(_failure_log, "hosts", None)
     if hosts is None:
@@ -134,8 +137,7 @@ def _record_failure(host: str) -> None:
 # A breaker per host: a source that keeps failing is left alone for a while
 # ───────────────────────────────────────────────────────────────
 # Without one, every request to a source that is rate-limiting (S2 without a key), out of
-# its daily budget (OpenAlex without a key) or behind a bot check (DBLP from some
-# networks) was retried four times — some 15 seconds — and the next reference did the
+# its daily budget (OpenAlex) was retried four times — some 15 seconds — and the next reference did the
 # same: one paper's lookups took nine minutes, most of it waiting on answers that never
 # came. After a few failures in a row the host is skipped for a cool-down; a request
 # made meanwhile fails at once, and is recorded as the source not answering. The first
@@ -144,7 +146,6 @@ _BREAKER_TRIP = 3
 _COOLDOWN_SECONDS: dict[str, float] = {
     "api.semanticscholar.org": _env_float("S2_COOLDOWN_SECONDS", 60.0),
     "api.openalex.org": _env_float("OPENALEX_COOLDOWN_SECONDS", 600.0),  # a spent daily budget
-    "dblp.org": _env_float("DBLP_COOLDOWN_SECONDS", 900.0),  # a bot check does not lift soon
 }
 _DEFAULT_COOLDOWN = 60.0
 _breaker_lock = threading.Lock()
@@ -234,7 +235,6 @@ def _retry_after_seconds(exc: urllib.error.HTTPError) -> float | None:
 # ``schema.Resolved.source`` — keep these in sync with the schema docstring.
 SOURCE_CROSSREF = "crossref"
 SOURCE_ARXIV = "arxiv"
-SOURCE_DBLP = "dblp"
 SOURCE_S2 = "s2"
 SOURCE_OPENALEX = "openalex"
 SOURCE_OPENLIBRARY = "openlibrary"
@@ -414,11 +414,20 @@ def search_crossref_by_fields(
 
 
 def _parse_crossref_item(it: dict) -> dict:
-    """Map one Crossref work object to a candidate dict."""
-    authors = [
-        " ".join(p for p in (a.get("given"), a.get("family")) if p)
-        for a in it.get("author", [])
-    ]
+    """Map one Crossref work object to a candidate dict.
+
+    An edited book is registered with its editors and no authors; the editors are then
+    the people the record names (a citation of the book names them), not nobody.
+
+    A contributor with a ``name`` and no given or family name is an organisation — a
+    report deposited with OSTI lists "Los Alamos National Laboratory (LANL)" and its
+    funders among the authors — and is no person the citation could name; it is left out.
+    """
+    def names(people: list[dict]) -> list[str]:
+        return [n for n in (" ".join(p for p in (a.get("given"), a.get("family")) if p)
+                            for a in people or []) if n]
+
+    authors = names(it.get("author", [])) or names(it.get("editor", []))
     year = None
     parts = (it.get("issued") or {}).get("date-parts") or [[None]]
     if parts and parts[0]:
@@ -496,9 +505,28 @@ def _parse_arxiv_entry(e: ET.Element) -> dict:
         "type": "preprint",
         "doi": (text(f"{_ARXIV}doi") or "").lower(),
         "url": arxiv_url,
-        "arxiv_id": arxiv_url.rsplit("/", 1)[-1] if arxiv_url else "",
+        "arxiv_id": _arxiv_id_of_url(arxiv_url),
         "abstract": _clean(text(f"{_ATOM}summary"), limit=_ABSTRACT_CHARS),
     }
+
+
+def _arxiv_id_of_url(url: str) -> str:
+    """"http://arxiv.org/abs/cs/0507025v1" -> "cs/0507025v1": an old-style id keeps its
+    archive, without which the number names a paper in every archive that used it."""
+    m = re.search(r"/abs/(.+)$", url or "")
+    return m.group(1) if m else (url or "").rsplit("/", 1)[-1]
+
+
+# The archives of the old arXiv scheme (August 1991 - March 2007): an id was
+# "archive/YYMMNNN", each archive counting from 001 every month.
+OLD_ARXIV_ARCHIVES = (
+    "acc-phys", "adap-org", "alg-geom", "ao-sci", "astro-ph", "atom-ph", "bayes-an",
+    "chao-dyn", "chem-ph", "cmp-lg", "comp-gas", "cond-mat", "cs", "dg-ga", "funct-an",
+    "gr-qc", "hep-ex", "hep-lat", "hep-ph", "hep-th", "math", "math-ph", "mtrl-th", "nlin",
+    "nucl-ex", "nucl-th", "patt-sol", "physics", "plasm-ph", "q-alg", "q-bio", "quant-ph",
+    "solv-int", "supr-con",
+)
+_VERSION_SUFFIX_RE = re.compile(r"v\d+$", re.IGNORECASE)
 
 
 def fetch_arxiv_by_id(arxiv_id: str) -> list[dict]:
@@ -510,7 +538,7 @@ def fetch_arxiv_by_id(arxiv_id: str) -> list[dict]:
     or when the id is empty. A bad id can't produce a false match: the resolver's
     arXiv-exact step still compares ids before accepting.
     """
-    stem = (arxiv_id or "").split("v")[0].strip()
+    stem = _VERSION_SUFFIX_RE.sub("", (arxiv_id or "").strip())  # not split("v"): "solv-int/…"
     if not stem:
         return []
     url = f"http://export.arxiv.org/api/query?id_list={urllib.parse.quote(stem)}&max_results=1"
@@ -518,6 +546,28 @@ def fetch_arxiv_by_id(arxiv_id: str) -> list[dict]:
         root = ET.fromstring(_get(url))
     except Exception:  # noqa: BLE001 — the API did not answer: the paper's page may
         return _arxiv_from_abs_page(stem)
+    return [_parse_arxiv_entry(e) for e in root.findall(f"{_ATOM}entry")]
+
+
+def fetch_arxiv_by_number(number: str) -> list[dict]:
+    """Every paper an old-style arXiv number names without its archive ("0507025").
+
+    The number alone is no identifier: cs/0507025 and math/0507025 are two papers. One
+    ``id_list`` query asks every old archive for it; the API returns only the ids that
+    exist. ``[]`` on any failure or for a number that is not ``YYMMNNN``.
+    """
+    stem = _VERSION_SUFFIX_RE.sub("", (number or "").strip())
+    if not re.fullmatch(r"\d{7}", stem):
+        return []
+    ids = ",".join(f"{archive}/{stem}" for archive in OLD_ARXIV_ARCHIVES)
+    url = (
+        f"http://export.arxiv.org/api/query?id_list={urllib.parse.quote(ids, safe=',/')}"
+        f"&max_results={len(OLD_ARXIV_ARCHIVES)}"
+    )
+    try:
+        root = ET.fromstring(_get(url))
+    except Exception:  # noqa: BLE001 — fail soft
+        return []
     return [_parse_arxiv_entry(e) for e in root.findall(f"{_ATOM}entry")]
 
 
@@ -535,22 +585,34 @@ def _arxiv_from_abs_page(stem: str) -> list[dict]:
     index's record of the same work without the id, and so without its full text.
     ``[]`` when the page does not answer or names no title and id.
     """
+    page = _arxiv_abs_page(stem)
+    record = _arxiv_abs_record(page) if page else None
+    return [record] if record else []
+
+
+def _arxiv_abs_page(ident: str) -> str | None:
+    """The HTML of arXiv's page for ``ident`` (an id, with or without a version), or
+    ``None`` when it does not answer."""
+    try:
+        return _get(_ARXIV_ABS_URL.format(id=urllib.parse.quote(ident)), retries=1).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 — fail soft
+        return None
+
+
+def _arxiv_abs_record(page: str) -> dict | None:
+    """A candidate dict from an arXiv page's ``citation_*`` meta tags, or ``None``."""
     import html as _html  # noqa: PLC0415
 
-    try:
-        page = _get(_ARXIV_ABS_URL.format(id=urllib.parse.quote(stem)), retries=1).decode("utf-8", "replace")
-    except Exception:  # noqa: BLE001 — fail soft
-        return []
     meta: dict[str, list[str]] = {}
     for m in _CITATION_META_RE.finditer(page):
         meta.setdefault(m.group(1).lower(), []).append(_html.unescape(m.group(2)).strip())
     title = (meta.get("title") or [""])[0]
     arxiv_id = (meta.get("arxiv_id") or [""])[0]
     if not (title and arxiv_id):
-        return []
+        return None
     # "Abbasi, Ali" -> "Ali Abbasi", as the API writes names.
     authors = [" ".join(reversed([p.strip() for p in a.split(",", 1)])).strip() for a in meta.get("author", [])]
-    return [{
+    return {
         "source": SOURCE_ARXIV,
         "title": _clean(title, limit=400),
         "authors": [a for a in authors if a],
@@ -561,7 +623,107 @@ def _arxiv_from_abs_page(stem: str) -> list[dict]:
         "url": f"http://arxiv.org/abs/{arxiv_id}",
         "arxiv_id": arxiv_id,
         "abstract": _clean((meta.get("abstract") or [""])[0], limit=_ABSTRACT_CHARS),
-    }]
+    }
+
+
+def fetch_arxiv_versions(arxiv_id: str) -> list[dict]:
+    """Every version arXiv lists for ``arxiv_id``, oldest first, each read off that
+    version's own page: ``{"version": k, "title", "authors", "year", …}``.
+
+    A later version may retitle the paper or change its author list — add an author,
+    swap the first two — and every index then serves the latest. A citation copied from
+    an earlier version is right about the version it copied. The page of the current
+    version lists the others in its submission history. ``[]`` on any failure.
+    """
+    stem = _VERSION_SUFFIX_RE.sub("", (arxiv_id or "").strip())
+    page = _arxiv_abs_page(stem) if stem else None
+    latest = _arxiv_abs_record(page) if page else None
+    if latest is None:
+        return []
+    numbers = {int(n) for n in re.findall(rf"/abs/{re.escape(stem)}v(\d+)\b", page)}
+    numbers |= {int(n) for n in re.findall(r"\[v(\d+)\]", page)}
+    count = max(numbers) if numbers else 1
+    # The submission history dates every version ("[v7] Wed, 2 Aug 2023 …"); a record's
+    # own date is its FIRST version's, whichever version's page it was read from.
+    submitted = {int(k): int(y) for k, y in _ARXIV_HISTORY_RE.findall(page)}
+    out: list[dict] = []
+    for k in range(1, count):
+        older = _arxiv_abs_page(f"{stem}v{k}")
+        record = _arxiv_abs_record(older) if older else None
+        if record is not None:
+            out.append({**record, "version": k, "version_year": submitted.get(k)})
+    out.append({**latest, "version": count, "version_year": submitted.get(count)})
+    return out
+
+
+# "[v2]</a></strong>  Tue, 5 Dec 2017 03:30:16 UTC" in an arXiv page's submission history.
+_ARXIV_HISTORY_RE = re.compile(r"\[v(\d+)\](?:\s*<[^>]+>)*\s*[A-Z][a-z]{2},\s+\d{1,2}\s+[A-Z][a-z]{2}\s+((?:19|20)\d{2})")
+
+
+def arxiv_id_exists(arxiv_id: str) -> bool | None:
+    """Does arXiv have a paper with this id? ``True`` / ``False`` when arXiv answers
+    (its page for the id, or a 404), ``None`` when it does not answer."""
+    stem = _VERSION_SUFFIX_RE.sub("", (arxiv_id or "").strip())
+    if not stem:
+        return None
+    try:
+        _get(_ARXIV_ABS_URL.format(id=urllib.parse.quote(stem)), retries=1)
+    except urllib.error.HTTPError as exc:
+        return False if exc.code in (404, 410) else None
+    except Exception:  # noqa: BLE001 — fail soft
+        return None
+    return True
+
+
+def lookup_doi(doi: str) -> tuple[str, dict | None]:
+    """What a DOI is registered as: ``("found", record)`` from Crossref, else DataCite
+    (Zenodo, arXiv, figshare … register there); ``("missing", None)`` when doi.org's
+    handle service does not know it; ``("failed", None)`` when a registry did not answer.
+    """
+    doi = (doi or "").strip().lower()
+    if not doi:
+        return "failed", None
+    answered = 0
+    try:
+        data = json.loads(_get(f"https://api.crossref.org/works/{urllib.parse.quote(doi)}", retries=2))
+        msg = data.get("message")
+        if isinstance(msg, dict) and msg.get("title"):
+            return "found", _parse_crossref_item(msg)
+        answered += 1
+    except urllib.error.HTTPError as exc:
+        answered += exc.code == 404
+    except Exception:  # noqa: BLE001 — fail soft
+        pass
+    try:
+        data = json.loads(_get(f"https://api.datacite.org/dois/{urllib.parse.quote(doi)}", retries=2))
+        attrs = ((data or {}).get("data") or {}).get("attributes") or {}
+        titles = [t.get("title") for t in attrs.get("titles") or [] if t.get("title")]
+        if titles:
+            return "found", {
+                "source": "datacite",
+                "title": _clean(titles[0], limit=400),
+                "authors": [c.get("name") or "" for c in attrs.get("creators") or []],
+                "year": _coerce_year(attrs.get("publicationYear")),
+                "venue": attrs.get("publisher") or "",
+                "doi": doi,
+                "url": attrs.get("url") or "",
+            }
+        answered += 1
+    except urllib.error.HTTPError as exc:
+        answered += exc.code == 404
+    except Exception:  # noqa: BLE001 — fail soft
+        pass
+    try:
+        data = json.loads(_get(f"https://doi.org/api/handles/{urllib.parse.quote(doi)}", retries=2))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and answered == 2:
+            return "missing", None
+        return "failed", None
+    except Exception:  # noqa: BLE001 — fail soft
+        return "failed", None
+    if data.get("responseCode") == 100 and answered == 2:
+        return "missing", None
+    return "failed", None  # registered, but with neither registry able to say as what
 
 
 def search_arxiv_by_title(
@@ -587,63 +749,6 @@ def search_arxiv_by_title(
     except Exception:  # noqa: BLE001 — fail soft
         return []
     return [_parse_arxiv_entry(e) for e in root.findall(f"{_ATOM}entry")]
-
-
-# ───────────────────────────────────────────────────────────────
-# DBLP (stdlib floor — CS bibliography)
-# ───────────────────────────────────────────────────────────────
-def search_dblp(query: str, max_results: int = 4) -> list[dict]:
-    """Look a reference up on DBLP. Strong author/venue signal for CS papers.
-
-    Uses the public publication search API
-    (https://dblp.org/search/publ/api). Returns candidate dicts; ``[]`` on
-    any failure.
-    """
-    params = urllib.parse.urlencode({"q": query, "format": "json", "h": max_results})
-    try:
-        body = _get(f"https://dblp.org/search/publ/api?{params}")
-    except Exception:  # noqa: BLE001
-        return []
-    try:
-        data = json.loads(body)
-    except ValueError:
-        # Not JSON: DBLP's bot-check page ("Making sure you're not a bot!"), served with
-        # a 202. That is the source not answering, not the source finding nothing — and it
-        # will not answer on a retry either.
-        _record_failure("dblp.org")
-        _breaker_note("dblp.org", False, hard=True)
-        return []
-
-    hits = (((data or {}).get("result") or {}).get("hits") or {}).get("hit") or []
-    out: list[dict] = []
-    for h in hits:
-        info = h.get("info") or {}
-        # DBLP gives authors as {"author": {...}} or {"author": [{...}, ...]}.
-        raw_authors = (info.get("authors") or {}).get("author")
-        authors: list[str] = []
-        if isinstance(raw_authors, list):
-            authors = [a.get("text", "") if isinstance(a, dict) else str(a) for a in raw_authors]
-        elif isinstance(raw_authors, dict):
-            authors = [raw_authors.get("text", "")]
-        elif isinstance(raw_authors, str):
-            authors = [raw_authors]
-        authors = [re.sub(r"\s+\d{4}$", "", a).strip() for a in authors if a]
-
-        out.append(
-            {
-                "source": SOURCE_DBLP,
-                "title": _clean(info.get("title"), limit=400),
-                "authors": authors,
-                "year": _coerce_year(info.get("year")),
-                "venue": info.get("venue", "") or "",
-                "type": info.get("type", ""),
-                "doi": (info.get("doi") or "").lower(),
-                "arxiv_id": "",
-                "url": info.get("ee") or info.get("url") or "",
-                "abstract": "",  # DBLP carries no abstracts
-            }
-        )
-    return out
 
 
 # ───────────────────────────────────────────────────────────────
@@ -803,7 +908,7 @@ def fetch_semantic_scholar_by_doi(doi: str, api_key: str | None = None) -> list[
 
 def fetch_semantic_scholar_by_arxiv(arxiv_id: str, api_key: str | None = None) -> list[dict]:
     """Fetch Semantic Scholar metadata by exact arXiv id, including abstract if known."""
-    stem = (arxiv_id or "").split("v")[0].strip()
+    stem = _VERSION_SUFFIX_RE.sub("", (arxiv_id or "").strip())
     return _fetch_semantic_scholar_by_id("ARXIV", stem, api_key)
 
 
@@ -1139,9 +1244,9 @@ def lookup_paper(query: str, source: str = "auto", max_results: int = 4) -> dict
 
     Args:
         query: the reference string or title as written in the bibliography.
-        source: ``"crossref"`` | ``"arxiv"`` | ``"dblp"`` | ``"s2"`` |
+        source: ``"crossref"`` | ``"arxiv"`` | ``"s2"`` |
             ``"openalex"`` | ``"auto"``. ``"auto"`` queries the stdlib floor
-            (Crossref + arXiv + DBLP) and, if credentials are present, the
+            (Crossref + arXiv) and, if credentials are present, the
             optional sources too. Optional sources return ``[]`` without a key
             or ``requests``, so ``"auto"`` is always safe offline.
         max_results: per-source candidate cap.
@@ -1168,8 +1273,6 @@ def lookup_paper(query: str, source: str = "auto", max_results: int = 4) -> dict
         candidates += search_crossref(query, max_results)
     if source in (SOURCE_ARXIV, "auto"):
         candidates += search_arxiv(query, max_results)
-    if source in (SOURCE_DBLP, "auto"):
-        candidates += search_dblp(query, max_results)
     if source in (SOURCE_S2, "auto"):
         candidates += search_semantic_scholar(query, max_results)
     if source in (SOURCE_OPENALEX, "auto"):

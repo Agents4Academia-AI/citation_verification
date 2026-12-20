@@ -101,7 +101,13 @@ class Settings(BaseModel):
     )
     scan_max_pages: int = Field(default=20, description="Pages of one scanned PDF the model reads.")
 
+    judge_audit: bool = Field(
+        default=False,
+        description="Save the exact prose-judge prompts and responses under the run's judge-audit/ (opt-in: they hold manuscript and cited-source text).",
+    )
+
     # ── Paths ──
+    judge_audit_dir: Path | None = Field(default=None, description="Where judge_audit saves; the run output directory's judge-audit/ by default.")
     papers_dir: Path = Field(default=Path("papers"), description="Per-paper artifact dir (source, refs, report.json, run.json).")
     chbench_data_dir: Path = Field(
         default=Path("/scratch/datasets/citation_verification_benchmark"),
@@ -206,6 +212,8 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         web_search_max_uses=int(get("WEB_SEARCH_MAX_USES") or 8),
         read_scans=_as_bool(get("READ_SCANS"), True),
         scan_max_pages=int(get("SCAN_MAX_PAGES") or 20),
+        judge_audit=_as_bool(get("JUDGE_AUDIT"), False),
+        judge_audit_dir=Path(d) if (d := _opt(get("JUDGE_AUDIT_DIR"))) else None,
         papers_dir=Path(papers),
         chbench_data_dir=Path(chbench),
     )

@@ -33,13 +33,6 @@ sources:
     dimension: [correctness, relevance]
     timeout_seconds: 20
 
-  dblp:
-    enabled: true
-    needs_key: false
-    base_url: "https://dblp.org/search/publ/api"
-    dimension: [correctness]
-    timeout_seconds: 20
-
   semantic_scholar:
     enabled: false                   # flip on once S2_API_KEY is set in .env
     needs_key: true

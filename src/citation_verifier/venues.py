@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 __all__ = [
-    "compare_venues", "venue_ids", "venue_kind", "is_workshop", "is_preprint",
+    "compare_venues", "venue_ids", "venue_kind", "is_workshop", "is_preprint", "names_book_publisher",
     "is_abbreviation_of", "SAME", "DIFFERENT", "UNKNOWN", "UNCOMPARABLE",
 ]
 
@@ -393,6 +393,26 @@ def is_preprint(text: str) -> bool:
     return "preprint" in kinds and not (kinds & set(_REAL))
 
 
+# A book's publisher, as a citation names it in place of a venue: "MIT Press", "Cambridge
+# University Press", "Morgan Kaufmann Publishers", "Springer-Verlag". Publishers that also
+# print journals under their own name ("Springer", "Elsevier", "Wiley") are not listed: a
+# citation naming one may be giving a journal's publisher.
+_BOOK_PUBLISHER_RE = re.compile(
+    r"\b(?:Press|Publishers?|Publishing|Verlag)\b|\b(?:O'Reilly|Addison[- ]Wesley|Prentice[- ]Hall|"
+    r"McGraw[- ]Hill|Morgan\s+Kaufmann|Chapman\s+(?:and|&)\s+Hall|now\s+Publishers)\b",
+    re.IGNORECASE,
+)
+
+
+def names_book_publisher(text: str) -> bool:
+    """True when ``text``, a cited venue, is a book's publisher (see
+    ``_BOOK_PUBLISHER_RE``) — the publisher opens it, and what follows is where it sits
+    ("MIT Press, Cambridge, MA"). A journal named before its publisher ("Neural
+    Computation, MIT Press") is a venue, and compared as one."""
+    first = re.split(r"[,;.]", (text or "").strip(), maxsplit=1)[0]
+    return bool(_BOOK_PUBLISHER_RE.search(first))
+
+
 def compare_venues(cited: str, canonical: str) -> str:
     """How a cited venue stands against the venue of the record it resolved to.
 
@@ -404,8 +424,12 @@ def compare_venues(cited: str, canonical: str) -> str:
       cited as a preprint and the record gives a venue; or it was cited as a main
       conference and the record says it appeared at that conference's workshop.
     * ``UNCOMPARABLE`` — one side cannot contradict the other: a proceedings series names
-      the volume and not the venue, and a preprint record says where a copy lives, not
-      that the work was never published.
+      the volume and not the venue, a preprint record (or a repository: Zenodo, figshare)
+      says where a copy lives, not that the work was never published, and a cited book
+      publisher ("MIT Press") says who printed a book — an index's journal record for
+      it is a review of the book, not the book (OpenAlex files the IEEE Transactions on
+      Neural Networks review of Sutton and Barto's "Reinforcement Learning: An
+      Introduction" as the book itself).
     * ``UNKNOWN`` — at least one string is not a venue the table knows; the caller
       decides with its own string tests.
 
@@ -425,6 +449,9 @@ def compare_venues(cited: str, canonical: str) -> str:
 
     real_c, pre_c, series_c = split(venue_ids(cited))
     real_k, pre_k, series_k = split(venue_ids(canonical))
+
+    if not (real_c or pre_c or series_c) and names_book_publisher(cited):
+        return UNCOMPARABLE        # cited by its publisher: a book, not a venue to compare
 
     if real_k:
         if real_c:

@@ -42,9 +42,9 @@ class _FakeRequests:
 
 
 def test_rate_limited_hosts_are_all_throttled():
-    # arXiv was throttled before; DBLP + S2 + OpenAlex are the ones that 429-dropped
-    # refs within a single paper. All must now carry a positive per-host interval.
-    for host in ("export.arxiv.org", "api.semanticscholar.org", "dblp.org", "api.openalex.org"):
+    # arXiv was throttled before; S2 + OpenAlex are the ones that 429-dropped refs
+    # within a single paper. All must now carry a positive per-host interval.
+    for host in ("export.arxiv.org", "api.semanticscholar.org", "api.openalex.org"):
         assert pl._HOST_MIN_INTERVAL.get(host, 0.0) > 0.0
 
 

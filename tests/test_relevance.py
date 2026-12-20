@@ -181,18 +181,57 @@ def test_fill_relevance_batch_excludes_table_citations_from_the_judge():
     assert SupportsClaim(out[1].supports_claim) is SupportsClaim.SUPPORTS
 
 
-def test_verdict_downgrades_clear_contradiction_to_does_not():
+def test_negated_or_out_of_scope_contradiction_is_not_a_label_override():
+    """Only affirmative contradiction wording changes the label: "nothing contradicts the
+    claim" once turned a "supports" into "does not support"."""
     from citation_verifier.backends.relevance_judge import _verdict_from_row
 
-    v = _verdict_from_row(
-        {"supports_claim": "partial", "justification": "chronologically impossible; the evidence contradicts the claim"}
-    )
+    for label, text in (
+        ("supports", "The abstract directly states the result; nothing contradicts the claim."),
+        ("partial", "Shows gains on GLUE but does not support the claim of SOTA on all tasks."),
+        ("supports", "Results consistent with, not inconsistent with, the claim."),
+        ("partial", "There is no contradiction; the source supports the attributed method."),
+        ("partial", "The source does not support the authors' own new corollary, which is not attributed to it."),
+        ("partial", "The evidence supports the aggregate observation, not the claimed global quantifier."),
+    ):
+        v = _verdict_from_row({"supports_claim": label, "justification": text})
+        assert SupportsClaim(v.supports_claim) is SupportsClaim(label)
+
+
+def test_explicit_affirmative_contradiction_still_overrides_soft_labels():
+    from citation_verifier.backends.relevance_judge import _verdict_from_row
+
+    for reason in ("Contradicts: the source gives the opposite result.", "The evidence contradicts the claim directly."):
+        for label in ("supports", "partial"):
+            v = _verdict_from_row({"supports_claim": label, "justification": reason})
+            assert SupportsClaim(v.supports_claim) is SupportsClaim.DOES_NOT
+
+
+def test_a_does_not_carries_its_named_basis():
+    from citation_verifier.backends.relevance_judge import _verdict_from_row
+
+    v = _verdict_from_row({"supports_claim": "does_not", "basis": "contradicts",
+                           "justification": "the paper reports the opposite trend"})
     assert SupportsClaim(v.supports_claim) is SupportsClaim.DOES_NOT
-    # mere absence ("does not mention") is honest abstention, not a contradiction
-    v2 = _verdict_from_row(
-        {"supports_claim": "partial", "justification": "the evidence does not mention this specific result"}
-    )
-    assert SupportsClaim(v2.supports_claim) is SupportsClaim.PARTIAL
+    assert v.justification == "contradicts: the paper reports the opposite trend"
+    v = _verdict_from_row({"supports_claim": "does_not", "basis": "off_topic", "justification": "off-topic: about X"})
+    assert v.justification == "off-topic: about X"  # not said twice
+
+
+def test_searched_not_found_needs_the_whole_text(monkeypatch):
+    """"Searched, not found" said of an abstract or excerpts is "inconclusive"; said of the
+    complete text it stands."""
+    from citation_verifier.backends import relevance_judge as rj
+
+    reply = ('[{"cite_key":"k","claims":[{"claim_id":"c","supports_claim":"does_not",'
+             '"basis":"not_found_in_full_text","justification":"the result is absent"}]}]')
+    judge = rj.LLMRelevanceJudge(mode="messages")
+    monkeypatch.setattr(judge, "_run_messages", lambda *a, **k: reply)
+    grp = {"evidence": "abstract", "members": [(0, "c", "a claim")]}
+    got = judge._judge_citation_chunk([("k", dict(grp))])
+    assert SupportsClaim(got["k"]["c"].supports_claim) is SupportsClaim.INCONCLUSIVE
+    got = judge._judge_citation_chunk([("k", dict(grp, full_text=True))])
+    assert SupportsClaim(got["k"]["c"].supports_claim) is SupportsClaim.DOES_NOT
 
 
 def test_group_system_reserves_does_not_to_three_named_cases():

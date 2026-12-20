@@ -143,12 +143,13 @@ def test_judge_batch_groups_evidence_by_citation(monkeypatch):
 
 
 def test_gate_corroborates_messy_reference_authors():
-    """The author gate must corroborate the CANDIDATE's surnames against the raw
-    reference (robust to 'Last, First' order + initials), not parse the reference's
-    author list — which used to mangle e.g. 'Diederik P. Kingma' to {'p'} and veto a
-    perfect title match. Hard rejection of subset false positives belongs to the
-    title-token gate, not noisy author/year metadata."""
-    g = MultiSourceResolver._gate
+    """The first author is read in whatever order the reference prints names ('First M.
+    Last' with a middle initial, 'Last, First') and compared by the name rules — which
+    used to mangle e.g. 'Diederik P. Kingma' to {'p'} and veto a perfect title match."""
+    from citation_verifier.grounding.resolver import _first_author_agrees
+
+    def g(c, ref, _year):
+        return _first_author_agrees(ref, c)
 
     # exact-title candidate; reference uses 'First M. Last' with a middle initial
     adam = Candidate(

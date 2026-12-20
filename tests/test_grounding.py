@@ -14,7 +14,6 @@ from citation_verifier.grounding.resolver import (
     _likely_title,
     _likely_titles,
     _looks_like_author_clause,
-    _should_search_arxiv,
 )
 from citation_verifier.interfaces import Candidate
 from citation_verifier.schema import MatchMethod
@@ -218,7 +217,9 @@ def test_author_gate_tolerates_glued_surname_initials():
         year=2021,
     )
 
-    assert MultiSourceResolver._gate(candidate, ref, 2022) is True
+    from citation_verifier.grounding.resolver import _first_author_agrees
+
+    assert _first_author_agrees(ref, candidate) is True
 
 
 def test_uncorroborated_near_title_does_not_match():
@@ -264,7 +265,9 @@ def test_abstract_top_up_falls_back_to_tldr(monkeypatch):
     monkeypatch.setattr(paper_lookup, "fetch_arxiv_by_id", boom)
     monkeypatch.setattr(paper_lookup, "fetch_openalex_by_doi", boom)
     c = Candidate(source="s2", title="GPT-2", extra={"tldr": "one-line summary"})
-    assert MultiSourceResolver(validate_urls=False)._abstract_top_up(c) == "one-line summary"
+    got = MultiSourceResolver(validate_urls=False)._abstract_top_up(c)
+    # …labelled as the AI summary it is, not passed off as the work's abstract
+    assert got.endswith("one-line summary") and got.startswith("[AI-generated one-line summary")
 
 
 def test_abstract_top_up_prefers_real_arxiv_abstract_over_tldr(monkeypatch):
@@ -346,15 +349,16 @@ def test_likely_title_handles_apostrophe_in_double_quotes():
     assert _likely_title(ref) == "Let’s verify step by step"
 
 
-def test_first_author_surname_helpers():
-    from citation_verifier.grounding.resolver import _cand_first_surname, _ref_first_surname
+def test_the_lead_author_is_the_first_name_the_reference_prints():
+    from citation_verifier.grounding.resolver import _ref_lead_author
 
-    assert _ref_first_surname("Hindle, A., Barr, E. T., Su, Z.") == "hindle"
-
-    class _C:
-        authors = ["Premkumar T. Devanbu"]
-
-    assert _cand_first_surname(_C()) == "devanbu"
+    # the reference the correctness stage builds: people separated by ";"
+    assert _ref_lead_author('Hindle, A.; Barr, E. T.; Su, Z. "On the naturalness of software" 2012') == "Hindle, A"
+    # printed references: a surname-first name spends a comma; "et al." is no name
+    assert _ref_lead_author('Hindle, A., Barr, E. T., Su, Z. "On the naturalness of software" 2012') == "Hindle, A"
+    assert _ref_lead_author('A. Hindle et al. "On the naturalness of software" 2012') == "A. Hindle"
+    assert _ref_lead_author("A. Author. A title. Journal, 2020.") == "A. Author"
+    assert _ref_lead_author('"A title with no authors" 2012') == ""
 
 
 def test_validate_url_only_flags_definitive_gone():
@@ -363,16 +367,6 @@ def test_validate_url_only_flags_definitive_gone():
 
     assert validate_url("") is True
     assert validate_url("not-a-url") is True
-
-
-def test_subtitle_reference_reduces_colon_prefixed_title():
-    # a colon-prefix the canonical record drops ("I Speak, You Verify: <title>") —
-    # the fallback search uses the post-colon title, matched against the subtitle.
-    from citation_verifier.grounding.resolver import _subtitle_reference
-
-    ref = 'Key, D. "I Speak, You Verify: Toward trustworthy neural program synthesis" 2022'
-    assert _subtitle_reference(ref) == 'Key, D. "Toward trustworthy neural program synthesis" 2022'
-    assert _subtitle_reference('Foo B. "A plain title with no colon" 2020') == ""
 
 
 def test_match_rejects_exact_id_with_contradicting_title():
@@ -542,20 +536,3 @@ def test_the_arxiv_id_survives_when_another_source_wins_the_match():
     assert _arxiv_from_siblings(sibling, [other]) == ""
     # and a near-namesake never contributes its id
     assert _arxiv_from_siblings(winner, [other]) == ""
-
-
-def test_a_spelled_out_venue_routes_the_reference_to_arxiv():
-    """A bibliography that writes the venue out rather than abbreviating it carries none of
-    the acronyms, so arXiv was never queried for it even though the paper is mirrored
-    there. Both spellings occur in one bibliography."""
-    assert _should_search_arxiv(
-        'Li, Jiaxin. "USIP". Proceedings of the IEEE/CVF international conference on '
-        "computer vision. 2019"
-    )
-    assert _should_search_arxiv(
-        "A. B. A study. Transactions of the Association for Computational Linguistics, 2023."
-    )
-    # a title that merely mentions the field must not route every reference to arXiv
-    assert not _should_search_arxiv(
-        "J. Doe. Deep learning for computer vision applications. My Book, 2019."
-    )

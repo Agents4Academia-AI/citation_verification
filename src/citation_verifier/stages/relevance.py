@@ -38,15 +38,19 @@ which we store in ``record.notes`` and ``record.evidence``.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Protocol, runtime_checkable
 
+from ..grounding.names import same_person
+from ..grounding.title_match import same_title_as_parsed
 from ..interfaces import Resolver
 from ..schema import (
     CitationRecord,
     Evidence,
     ModelTier,
     Priority,
+    Resolved,
     SupportsClaim,
 )
 
@@ -79,7 +83,7 @@ class RelevanceVerdict:
     defaults so a partial judge response still degrades cleanly.
     """
 
-    __slots__ = ("supports_claim", "priority", "confidence", "justification", "model_tier", "basis", "missing")
+    __slots__ = ("supports_claim", "priority", "confidence", "justification", "model_tier", "basis", "missing", "evidence_quote")
 
     def __init__(
         self,
@@ -88,12 +92,15 @@ class RelevanceVerdict:
         confidence: float | None = None,
         justification: str = "",
         model_tier: ModelTier | str = ModelTier.JUDGE,
+        evidence_quote: str = "",
     ) -> None:
         self.supports_claim = SupportsClaim(supports_claim)
         self.priority = Priority(priority) if priority is not None else None
         self.confidence = confidence
         self.justification = justification
         self.model_tier = ModelTier(model_tier)
+        # The passage the judge says its verdict rests on (verbatim; validated before use).
+        self.evidence_quote = evidence_quote
         # What the judge was shown, for the report's "(based on …)" label; None = abstract.
         self.basis: str | None = None
         # True when no judgement was made at all (the judge's answer left this claim out,
@@ -249,6 +256,8 @@ def fill_relevance_batch(
                 "claim": rec.claim.text,
                 "abstract": abstract,
                 "resolved": rec.resolved,
+                "cited_work": _cited_work(rec),
+                "marker": _marker(rec),
             }
         )
 
@@ -304,9 +313,18 @@ def _infer_priority(claim_text: str) -> Priority:
 
 
 def _retrieve_abstract(record: CitationRecord, resolver: Resolver) -> str:
-    """Prefer an abstract already on ``record.resolved``; else try the resolver."""
+    """Prefer an abstract already on ``record.resolved``; else try the resolver.
+
+    The correctness stage may have set aside what the resolver returns for this
+    reference — rejected it as another work, or replaced it with the work's own page. A
+    second resolution then returns that record again, and its abstract is another work's.
+    So the abstract is taken from it only when it is the work ``record.resolved`` names,
+    and not at all when correctness looked and accepted nothing.
+    """
     if record.resolved and record.resolved.abstract:
         return record.resolved.abstract
+    if record.resolved is None and record.metadata_issues:
+        return ""  # correctness ran and abstained (its note says why)
     reference = (record.cited_as.raw or record.cited_as.title or "").strip()
     if not reference:
         return ""
@@ -314,12 +332,42 @@ def _retrieve_abstract(record: CitationRecord, resolver: Resolver) -> str:
         resolved = resolver.resolve(record.cite_key, reference)
     except Exception:  # noqa: BLE001
         return ""
-    if resolved and resolved.abstract:
-        # Backfill resolved if correctness skipped it, but do not clobber a match.
-        if record.resolved is None:
-            record.resolved = resolved
+    if not (resolved and resolved.abstract):
+        return ""
+    if record.resolved is None:  # correctness skipped: backfill
+        record.resolved = resolved
         return resolved.abstract
-    return ""
+    return resolved.abstract if _same_work(record.resolved, resolved) else ""
+
+
+_ARXIV_STEM_RE = re.compile(r"v\d+$", re.IGNORECASE)
+
+
+def _same_work(a: Resolved, b: Resolved) -> bool:
+    """Do two records name one work? Identifiers decide when both carry one.
+
+    Else the titles, by the fixed title rules (:mod:`grounding.title_match`), never a
+    similarity score: one record's title is the other's — or the other's with text a
+    repository glued on after it ("… particle numbers. University Research Archive"), or
+    its main title or subtitle alone — and the author lists name a person in common (by
+    the name rules: "Petar M. Djuric" is "Petar M. Djurić"), whatever their order, which
+    a repository page does not keep. A part of a title by other people is another work:
+    "Fifteen years later" (Weeke, Strömgren) is the subtitle of "A tutorial on particle
+    filtering and smoothing: Fifteen years later" (Doucet, Johansen). Without authors to
+    compare, the whole titles must be one title.
+    """
+    if a.doi and b.doi:
+        return a.doi.strip().lower() == b.doi.strip().lower()
+    if a.arxiv_id and b.arxiv_id:
+        return _ARXIV_STEM_RE.sub("", a.arxiv_id.strip()) == _ARXIV_STEM_RE.sub("", b.arxiv_id.strip())
+    if not ((a.title or "").strip() and (b.title or "").strip()):
+        return False
+    people_a = [x for x in a.authors or [] if (x or "").strip()]
+    people_b = [x for x in b.authors or [] if (x or "").strip()]
+    parts = bool(people_a and people_b)
+    if not (same_title_as_parsed(a.title, b.title, parts=parts) or same_title_as_parsed(b.title, a.title, parts=parts)):
+        return False
+    return not parts or any(same_person(x, y) for x in people_a for y in people_b)
 
 
 def _abstract_evidence(record: CitationRecord, abstract: str) -> Evidence:
@@ -370,7 +418,7 @@ def _escalate_to_full_text(
     # fetch each cited paper at most once per run; value carries text + provenance
     fulltext_cache: dict[str, FullTextResult] = {}
     esc_items: list[dict] = []
-    esc_meta: list[tuple[int, list[tuple[str, str]], str, str]] = []
+    esc_meta: list[tuple[int, str, str, str, str]] = []
     for pos, (rec, verdict) in enumerate(zip(records, verdicts, strict=False)):
         if verdict is None:
             continue
@@ -383,10 +431,13 @@ def _escalate_to_full_text(
         #     introduction is a statement about what those two parts contain. It was
         #     escalated only for claims a keyword list took for methods/data/results, and
         #     a third of one batch's pairs stopped at "partial" with the body unread.
-        # A clear abstract-level `supports` is terminal and skips this.
+        #   - supports: the same second reading. Escalating every verdict but this one gave
+        #     the others a second draw towards "supports" and this one none away from it,
+        #     so the verdicts leant towards "supports". (ESCALATE_SUPPORTS=0 restores the
+        #     cheaper, one-sided behaviour.)
         escalate = sc in (
             SupportsClaim.INCONCLUSIVE.value, SupportsClaim.DOES_NOT.value, SupportsClaim.PARTIAL.value
-        )
+        ) or (sc == SupportsClaim.SUPPORTS.value and _escalate_supports())
         if not escalate:
             continue
         # Full-text source, by precision/cost (each cited paper fetched once), through
@@ -417,8 +468,8 @@ def _escalate_to_full_text(
         if not ftr:
             continue
         sections = split_sections(ftr.text)
+        whole = len(ftr.text) <= _WHOLE_PAPER_CHARS and PREVIEW_LABEL not in (ftr.source or "")
         if len(ftr.text) <= _WHOLE_PAPER_CHARS:
-            chunks = select_evidence_chunks(rec.claim.text, sections, k=1)  # for the label
             # A publisher's preview is the first pages: called the complete text, what it
             # does not say would read as what the work does not say.
             head = (
@@ -440,9 +491,14 @@ def _escalate_to_full_text(
                 "claim": rec.claim.text,
                 "abstract": evidence,
                 "resolved": rec.resolved,
+                "cited_work": _cited_work(rec),
+                "marker": _marker(rec),
+                # The whole work, not excerpts or a preview: only then can "searched, not
+                # found" be said of it.
+                "full_text": whole,
             }
         )
-        esc_meta.append((pos, chunks, ftr.source, ftr.url))
+        esc_meta.append((pos, evidence, ftr.text, ftr.source, ftr.url))
 
     if not esc_items:
         return verdicts, {}
@@ -451,8 +507,8 @@ def _escalate_to_full_text(
     except Exception:  # noqa: BLE001 — degrade-not-crash: keep the Stage-1 verdicts
         return verdicts, {}
 
-    escalated: dict[int, tuple[str, str]] = {}  # pos -> (top section heading, source notes)
-    for (pos, chunks, source, url), v2 in zip(esc_meta, esc_verdicts, strict=False):
+    escalated: dict[int, tuple[str, str]] = {}  # pos -> (section heading, source notes)
+    for (pos, evidence, source_text, source, url), v2 in zip(esc_meta, esc_verdicts, strict=False):
         # A claim the full-text answer left out keeps its first verdict: "the judge
         # returned no verdict" replaced a real one in an earlier run.
         if v2 is None or getattr(v2, "missing", False):
@@ -460,32 +516,74 @@ def _escalate_to_full_text(
         verdicts[pos] = v2
         # A preview is not the whole work and a transcription is not the printed text:
         # the basis says so.
-        escalated[pos] = ((chunks[0][0] if chunks else "") or "", source_notes(source))
-        records[pos].evidence = _add_evidence(
-            records[pos].evidence, _fulltext_evidence(records[pos], chunks, source=source, url=url)
-        )
+        # The evidence shown is the passage the judge names, once it is found in what the
+        # judge was given and in the source itself (a context header is not source text).
+        quote = _validated_quote(getattr(v2, "evidence_quote", ""), evidence)
+        quote = _validated_quote(quote, source_text)
+        notes = source_notes(source)
+        if quote:
+            records[pos].evidence = _add_evidence(
+                records[pos].evidence,
+                Evidence(kind="full_text", source=f"{source or 'full text'} (judge-selected passage)",
+                         quote=quote, url=url or (records[pos].resolved.url if records[pos].resolved else None)),
+            )
+        else:
+            # A heuristic excerpt can be unrelated to a whole-paper verdict. Do not
+            # present one as the judge's evidence, or invent a section attribution.
+            notes += "; no validated judge-selected quotation available"
+        escalated[pos] = ("", notes)
     return verdicts, escalated
 
 
-def _fulltext_evidence(
-    record: CitationRecord, chunks: list[tuple[str, str]], *, source: str = "", url: str = ""
-) -> Evidence:
-    """Package retrieved full-text chunks as Evidence, tagged with channel + section.
+def _escalate_supports() -> bool:
+    """Whether abstract-level ``supports`` verdicts get the full-text reading too."""
+    return os.environ.get("ESCALATE_SUPPORTS", "1").strip().lower() not in ("0", "false", "no", "off")
 
-    ``source`` is the full-text channel (``arxiv_html``/``unpaywall``/… ); falls
-    back to the resolved id/url when a caller didn't supply one. The section heading
-    comes from the top-ranked chunk, so provenance reads e.g. ``unpaywall §Introduction``.
+
+def _cited_work(rec: CitationRecord) -> str:
+    """The cited work as the reference list gives it — "Vaswani et al., 'Attention is all
+    you need', 2017" — so the judge knows which work a citation is (the evidence alone
+    does not say, and a sentence can cite several)."""
+    c = rec.cited_as
+    title = c.title or (rec.resolved.title if rec.resolved else "") or ""
+    names = [a for a in c.authors or [] if (a or "").strip()]
+    who = (names[0] + (" et al." if len(names) > 1 else "")) if names else ""
+    bits = [b for b in (who, f"'{title}'" if title else "", str(c.year or "")) if b]
+    return ", ".join(bits)
+
+
+def _marker(rec: CitationRecord) -> str:
+    """How the claim text marks this citation, when that can be told: ``[12]`` for the
+    numbered reference ``ref-12`` whose number the claim prints."""
+    m = re.fullmatch(r"ref-(\d{1,3})", rec.cite_key or "")
+    if not m:
+        return ""
+    n = m.group(1)
+    for group in re.findall(r"\[([\d,;\s–-]+)\]", rec.claim.text or ""):
+        nums: set[str] = set()
+        for part in re.split(r"[,;]", group):
+            ends = [x for x in re.split(r"\s*[–-]\s*", part.strip()) if x.isdigit()]
+            if len(ends) == 2 and int(ends[0]) <= int(ends[1]) and int(ends[1]) - int(ends[0]) < 50:
+                nums |= {str(k) for k in range(int(ends[0]), int(ends[1]) + 1)}
+            nums |= set(ends)
+        if n in nums:
+            return f"[{n}]" if group.strip() == n else f"[{group.strip()}] (reference {n})"
+    return ""
+
+
+def _validated_quote(quote: str, evidence: str) -> str:
+    """Check occurrence, not entailment; only whitespace differences are ignored.
+
+    Check the exact supplied context (including the long-paper excerpt path), not
+    unseen parts of a retrieved paper. Reject invented/ellipsis-spliced text and
+    overlong quotations instead of silently substituting or truncating them.
     """
-    heading = (chunks[0][0] if chunks else "") or "full text"
-    channel = source
-    if not channel and record.resolved:
-        channel = record.resolved.arxiv_id or record.resolved.url or ""
-    return Evidence(
-        kind="full_text",
-        source=f"{channel or 'arxiv'} §{heading}",
-        quote=_snippet("  ".join(c for _, c in chunks)),
-        url=url or (record.resolved.url if record.resolved else None),
-    )
+    if not isinstance(quote, str):
+        return ""
+    quote = " ".join(quote.split())
+    if not 20 <= len(quote) <= 2000:
+        return ""
+    return quote if quote in " ".join(evidence.split()) else ""
 
 
 def _add_evidence(items: list[Evidence], new: Evidence) -> list[Evidence]:

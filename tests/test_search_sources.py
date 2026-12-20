@@ -25,7 +25,7 @@ from citation_verifier.stages import correctness as C
 _LOOKUPS = (
     "search_semantic_scholar_match", "search_crossref_by_fields", "search_arxiv_by_title",
     "search_openalex_by_title", "search_openlibrary", "search_openreview", "search_crossref",
-    "search_semantic_scholar", "search_openalex", "search_dblp", "search_arxiv",
+    "search_semantic_scholar", "search_openalex", "search_arxiv",
 )
 
 
@@ -124,13 +124,6 @@ def test_openreview_returns_the_paper_with_its_abstract(monkeypatch):
     assert row["abstract"].startswith("We identify") and row["authors"][0] == "Xingyu Dang"
 
 
-def test_a_dblp_bot_check_page_is_dblp_not_answering(monkeypatch):
-    monkeypatch.setattr(paper_lookup, "_get", lambda url, **kw: b"<!doctype html><title>Making sure you're not a bot!</title>")
-    paper_lookup.reset_failures()
-    assert paper_lookup.search_dblp("Deep learning Goodfellow") == []
-    assert "dblp.org" in paper_lookup.failures()
-
-
 # ── the cascade ──────────────────────────────────────────────────────────────
 def test_a_book_the_paper_indexes_lack_is_found_and_a_review_of_it_is_not_taken(offline):
     ref = "Ian Goodfellow, Yoshua Bengio, Aaron Courville, and Yoshua Bengio. Deep learning, volume 1. MIT Press, 2016."
@@ -162,7 +155,7 @@ def test_not_found_names_the_sources_that_were_asked(offline):
     note = C.fill_correctness(rec, resolver=resolver).metadata_issues[0]
     assert note.startswith("could not retrieve a confident match — searched")
     assert "Crossref" in note and "OpenAlex" in note
-    assert "DBLP" not in note  # not routed for this reference, so not asked
+    assert "DBLP" not in note  # no longer a source
 
 
 def test_an_acl_reference_splits_at_its_year_whatever_the_names_look_like():
@@ -239,14 +232,6 @@ def test_a_failing_source_is_left_alone_after_a_few_failures(monkeypatch):
     assert len(calls) == 4
     with pytest.raises(paper_lookup.SourceDown):
         paper_lookup._get("https://api.semanticscholar.org/graph/v1/paper/w")
-
-
-def test_a_bot_check_page_closes_off_dblp_at_once(monkeypatch):
-    monkeypatch.setattr(paper_lookup, "_get", lambda url, **kw: b"<!doctype html><title>Making sure you're not a bot!</title>")
-    assert paper_lookup.search_dblp("anything") == []
-    monkeypatch.undo()
-    with pytest.raises(paper_lookup.SourceDown):
-        paper_lookup._get("https://dblp.org/search/publ/api?q=x")
 
 
 def test_a_placeholder_abstract_leaves_a_record_thin():

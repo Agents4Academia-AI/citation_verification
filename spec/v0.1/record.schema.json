@@ -526,7 +526,7 @@
       "type": "object"
     },
     "Severity": {
-      "description": "Issue severity for the row. Surfaced in the report **Summary** (no longer a\nper-row table column).\n\nMay be judged by the model OR derived deterministically from\n``(exists, supports_claim, priority)`` via :func:`derive_severity`\n(see docs/DECISIONS.md). The schema permits either; the field records\nwhichever was used.",
+      "description": "Issue severity for the row. Surfaced in the report **Summary** (no longer a\nper-row table column).\n\nMay be judged by the model OR derived deterministically from\n``(exists, supports_claim, priority)`` and the record's metadata findings via\n:func:`derive_severity` / :func:`record_severity` (see docs/DECISIONS.md). The schema permits either; the field records\nwhichever was used.",
       "enum": [
         "high",
         "medium",

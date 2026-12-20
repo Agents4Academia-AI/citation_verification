@@ -43,6 +43,7 @@ from .schema import (
     derive_severity,
     export_json_schema,
     json_schema,
+    record_severity,
 )
 
 __version__ = "0.1.0"
@@ -67,6 +68,7 @@ __all__ = [
     "ModelTier",
     "MatchMethod",
     "derive_severity",
+    "record_severity",
     "json_schema",
     "export_json_schema",
     # interfaces

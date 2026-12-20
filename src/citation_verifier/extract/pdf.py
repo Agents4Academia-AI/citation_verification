@@ -25,8 +25,10 @@ import re
 import unicodedata
 from pathlib import Path
 
+from ..bibnotes import author_note, without_author_note
 from ..interfaces import PaperSource
 from ..schema import CitationRecord, CitedAs, Claim, Paper
+from ..venues import is_preprint, venue_ids
 from .latex import TABLE_NOTE, _split_authors, make_claim_id, publication_year
 from .pdf_links import extract_link_citations, extract_text_citations
 from .pdf_refs import extract_reference_sections
@@ -246,9 +248,12 @@ _REF_TAIL_RE = re.compile(
 # "arxiv.org/abs/2102.00182" / "arxiv.org/pdf/2102.00182(.pdf)" (optional v-suffix,
 # or old-style "math/0211159"), or the DBLP/Semantic-Scholar BibTeX form
 # "ArXiv, abs/1706.04599" / "CoRR, abs/1412.6980". Many bibliographies cite only the URL.
+# An old-style number is also taken without its archive ("arXiv:0507025", YYMMNNN from
+# 9108 to 0703): the resolver looks it up in every archive.
 _ARXIV_RE = re.compile(
     r"(?:arXiv:\s*|arxiv\.org/(?:abs|pdf)/|\b(?:arXiv|CoRR)\s*[,.]?\s*(?:preprint\s*)?abs/)"
-    r"([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+/\d{7})",
+    r"([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z\-]+/\d{7}"
+    r"|(?:9[1-9]|0[0-7])(?:0[1-9]|1[0-2])\d{3}(?:v\d+)?(?![\d.]))",
     re.IGNORECASE,
 )
 _DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", re.IGNORECASE)
@@ -563,8 +568,11 @@ _AY_RUN_RE = re.compile(
 # Tibshirani." — matches "<multi-word surname>, <initial>" at its start, and the rest of
 # the author list ("Candes, and R. Tibshirani") was then taken for the title's opening.
 # The first author became "Anastasios Nikolas Angelopoulos, E.", bound to nothing, and
-# would have been reported as a first-author mismatch.
+# would have been reported as a first-author mismatch. The surname may open with a
+# particle: "Michel Caffarel, P. Del Moral, and Luc de Montella." read "Michel Caffarel,
+# P." as one author and "Del Moral, and Luc de Montella" as the title.
 _AUTHOR_LIST_GOES_ON_RE = re.compile(
+    r"(?:(?:[Vv]an|[Vv]on|[Dd]er|[Dd]en|[Dd]el|[Dd]ella|[Dd]e|[Dd]i|[Dd]a|[Dd]u|[Dd]os|[Ll]a|[Ll]e)\s+)*"
     r"[A-Z][\w'’`-]+(?:\s*,\s*and\s+[A-Z]|\s+and\s+[A-Z]\.|\s*,\s*[A-Z]\.\s*[A-Z][a-z])"
 )
 
@@ -594,12 +602,21 @@ _TITLE_START = r"[A-Z0-9“”\"‘’'(]"  # a title may open with a capital, d
 # ", and <Name>." — so the title may start with any capital/digit without leaking.
 # Comma separators keep each name from greedily eating the next, so neither the
 # leading list nor the title overshoots.
+# After the first name, a name may carry words printed in lower case — "Yun chen Chen",
+# "Oded teht sun", "C. J. H. un", or "yelong shen" whole — as an index or an author's own
+# spelling has it. The first name and the last (after "and") stay capitalised: those are
+# what tell a list of people from an entry that opens with its title ("Proper scoring
+# rules and Bregman divergences. Bernoulli") — a lower-case word is never allowed there.
+_GNF_LOWER = r"(?!(?:and|et|al|in|of|on|the|for|with|to|from|by|via|a|an)\b)[a-zß-ÿ]{2,}(?:[-’'][a-zß-ÿ]+)*"
+_GNF_LOOSE_NAME = (
+    rf"(?:{_GNF_TOKEN}|{_GNF_LOWER})(?:\s+(?:{_GNF_PARTICLE}\s+)*(?:{_GNF_TOKEN}|{_GNF_LOWER})){{1,3}}"
+)
 _GNF_ETAL_RE = re.compile(
-    rf"^\s*(?P<authors>{_GNF_NAME}(?:\s*,\s*{_GNF_NAME})*)\s*,?\s+et\s+al\.\s+(?P<rest>{_TITLE_START}.+)$",
+    rf"^\s*(?P<authors>{_GNF_NAME}(?:\s*,\s*{_GNF_LOOSE_NAME})*)\s*,?\s+et\s+al\.\s+(?P<rest>{_TITLE_START}.+)$",
     re.DOTALL,
 )
 _GNF_AND_RE = re.compile(
-    rf"^\s*(?P<authors>{_GNF_NAME}(?:\s*,\s*{_GNF_NAME})*\s*,?\s+(?:and|&)\s+{_GNF_LAST})"
+    rf"^\s*(?P<authors>{_GNF_NAME}(?:\s*,\s*{_GNF_LOOSE_NAME})*\s*,?\s+(?:and|&)\s+{_GNF_LAST})"
     rf"\.\s+(?P<rest>{_TITLE_START}.+)$",
     re.DOTALL,
 )
@@ -664,7 +681,9 @@ def _split_given_name_first(head: str) -> tuple[list[str], str | None] | None:
         m = rx.match(head)
         if m:
             authors = _split_gnf_authors(m.group("authors"))
-            if len(authors) >= 2:  # a real list (a lone "Firstname Lastname. Title" isn't GNF-safe)
+            # A real list; or one name closed by "et al." ("Chien-Yi Wu et al. Title"), an
+            # unambiguous end — a lone "Firstname Lastname. Title" is not GNF-safe.
+            if len(authors) >= 2 or (authors and rx is _GNF_ETAL_RE):
                 return authors, _title_from(m.group("rest"))
     # Single author ("Harrison Chase. Langchain …") — needs the stricter full-word rule.
     m = _GNF_SOLO_RE.match(head)
@@ -701,7 +720,33 @@ def _title_from(title_raw: str) -> str | None:
     # ("… knowledge. nature, 550(7676):354–359, 2017") — keyed on a volume(issue):page.
     title = re.split(r"\.\s+\S.*?\b\d{1,4}\s*\(\d{1,4}\)\s*:\s*\d", title, maxsplit=1)[0].strip(" .,")
     title = re.sub(r",\s*(?:19|20)\d{2}[a-z]?$", "", title).strip(" .,")
-    return title or None
+    return _without_venue_after_question(title) or None
+
+
+# What opens a venue name: "Advances in …", "Proceedings of …", "Journal of …", "IEEE …".
+_VENUE_LEAD_RE = re.compile(
+    r"(?i)(?:in\b|advances\s+in\b|proceedings\b|proc\.|journal\b|transactions\b|trans\.|"
+    r"international\b|conference\b|annual\b|annals\b|arxiv\b|ieee\b|acm\b|siam\b|"
+    r"workshop\b|symposium\b)"
+)
+
+
+def _without_venue_after_question(title: str) -> str:
+    """A title that ends in "?" or "!" with the venue after it taken off.
+
+    No full stop follows such a title, so the venue ran on into it: "When does label
+    smoothing help? Advances in Neural Information Processing Systems (NeurIPS)" was
+    searched for as one title and found nowhere. The rest counts as a venue only when it
+    opens as one ("Advances in", "Proceedings", "Journal", …) and the venue table knows
+    it, so a subtitle after a question ("… random? Evidence from NeurIPS 2014") stays.
+    """
+    m = re.search(r"[?!]\s+(?=\S)", title)
+    if not m:
+        return title
+    rest = title[m.end():]
+    if _VENUE_LEAD_RE.match(rest) and (venue_ids(rest) or is_preprint(rest)):
+        return title[: m.end()].strip()
+    return title
 
 
 # Springer/LNCS colon style ("Surname, I., …, Surname, I.: Title. In: Venue (Year)").
@@ -764,6 +809,10 @@ def _split_author_title(body: str) -> tuple[list[str], str | None]:
     got merged with no spaces).
     """
     head = re.split(r"(?i)\b(?:arxiv|doi|https?://)", body)[0]
+    # An edited book names its editors as its authors, marked "(eds.)" or ", editors": the
+    # mark stood between the last name and its full stop, so no tier saw the list end and
+    # "Nando de Freitas, and Neil Gordon (eds.)" became the title.
+    head = _EDITORS_RE.sub("", head)
 
     # Tier 0a: Springer/LNCS colon style — the author run ends at ":", not a period,
     # so the period tiers below would steal the last author into the title. Tried
@@ -834,6 +883,10 @@ def _split_author_title(body: str) -> tuple[list[str], str | None]:
             authors = _split_authors(author_str.replace(",", " and ")) or [author_str]
             return authors, _title_from(m.group("rest"))
 
+    org = _organisation_author(head)
+    if org:
+        return org
+
     toks = head.split()
     cut = None
     for i in range(1, len(toks) - 1):
@@ -847,11 +900,96 @@ def _split_author_title(body: str) -> tuple[list[str], str | None]:
             cut = i
             break
     if cut is None:
-        return _vancouver_split(head)
+        authors, title = _vancouver_split(head)
+        first = re.split(r"\.\s+", head.strip(), maxsplit=1)[0]
+        if not authors and not title and len(first.split()) >= 3 and not _could_be_names(first):
+            # No boundary at all: an entry that opens with a sentence-case title and names
+            # nobody ("Likelihood-ratio calibration using prior-weighted proper scoring
+            # rules. arXiv …") — the title is its first sentence.
+            return [], _title_from(head)
+        return authors, title
     cut = _rewind_colon_title_prefix(toks, cut)
-    author_str = " ".join(toks[:cut]).strip(" .,")
+    lead = " ".join(toks[:cut])
+    if not _could_be_names(lead) or (toks[cut].endswith(":") and not re.search(r"[.,;]$", lead)):
+        # The entry opens with its title and names nobody ("Proper scoring rules and
+        # Bregman divergences. arXiv …"): what stands before the boundary is the title's
+        # opening ("Proper scoring rules and", "Beyond" of "Beyond Tsybakov: …"), not a
+        # list of people, and was reported as the first author.
+        return [], _title_from(head)
+    author_str = lead.strip(" .,")
     authors = _split_authors(author_str.replace(",", " and ")) if author_str else []
     return authors, _title_from(" ".join(toks[cut:]))
+
+
+# An organisation named as the author: one sentence of capitalised words before the title
+# ("MIT Climate Group. A cautionary tale …", "Anthropic. The Claude 3 model family: …",
+# "BigScience Workshop. BLOOM: …"). Told from a title in title case by what an
+# organisation's name is: a single word, or a name with an acronym in it ("MIT", "AI") or
+# ending in a word organisations are called by ("Group", "Team", "Workshop").
+_ORG_LEAD_RE = re.compile(r"^\s*(?P<org>[^\W\d_][\w&’'-]*(?:\s+[^\W\d_][\w&’'-]*){0,4})\.\s+(?P<rest>\S.*)$", re.DOTALL)
+_ORG_WORDS = frozenset(
+    "group team lab labs laboratory inc corp corporation company foundation institute consortium "
+    "collaboration council committee association society agency organization organisation workshop "
+    "project initiative center centre office ministry commission alliance research".split()
+)
+
+
+def _organisation_author(head: str) -> tuple[list[str], str | None] | None:
+    """``([organisation], title)`` when the entry opens with an organisation's name as its
+    author (see ``_ORG_LEAD_RE``); ``None`` otherwise. The title must follow, two words at
+    least: a lone capitalised word before a venue ("Adam. In ICLR") is a title."""
+    m = _ORG_LEAD_RE.match(head)
+    if not m:
+        return None
+    words = m.group("org").split()
+    if not all(w[:1].isupper() for w in words):
+        return None
+    acronym = any(len(w) >= 2 and w.isupper() and w.isalpha() for w in words)
+    if not (len(words) == 1 or acronym or words[-1].lower() in _ORG_WORDS):
+        return None
+    if any(re.fullmatch(r"[^\W\d_]\.?", w) for w in words):
+        return None  # an initial: "Smith J.", "M. Jadeja and N. Varia" are people
+    title = _title_from(m.group("rest"))
+    if not title or len(title.split()) < 2 or re.match(r"(?i)(?:in|proceedings|advances)\b", title):
+        return None
+    return [m.group("org").strip()], title
+
+
+# An editors mark after the names: "(eds.)", "(Ed.)", "(editors)", ", editors", ", eds.".
+_EDITORS_RE = re.compile(
+    r"\s*\((?:eds?|editors?)\.?\)|,\s*(?:eds?\.|editors?)(?=\s*[.:])", re.IGNORECASE
+)
+
+# Lower-case words a list of names may hold: particles of surnames and the joining words.
+_NAME_SMALL_WORDS = frozenset(
+    "van von der den del della de di da du dos das do la le bin ibn al el y e ter ten zu af av "
+    "and et al others".split()
+)
+
+
+def _could_be_names(text: str) -> bool:
+    """False when ``text`` reads as the opening of a sentence-case title, not as names.
+
+    Names are capitalised word by word, save particles ("Luc de Montella") and joining
+    words; a title in sentence case has lower-case words of its own ("Proper scoring
+    rules and"), and a title's lead ends at its colon ("Evaluating posterior
+    probabilities:"). A list printed all in lower case ("yelong shen") cannot be told from
+    a lower-case title, and is left as it was read.
+    """
+    words = [w.strip(".,;()") for w in text.split()]
+    words = [w for w in words if w]
+    if not words:
+        return False
+    if text.rstrip().endswith(":"):
+        return False
+    if not words[0][:1].isupper():
+        return True
+    return not any(
+        w[:1].islower()
+        and w.lower() not in _NAME_SMALL_WORDS
+        and not re.match(r"(?i)(?:al|el|ibn|bin|d|de|da|di|van|von)['’-]", w)
+        for w in words[1:]
+    )
 
 
 def _rewind_colon_title_prefix(toks: list[str], cut: int) -> int:
@@ -883,12 +1021,35 @@ def _vancouver_split(head: str) -> tuple[list[str], str | None]:
     return authors, (title or None)
 
 
+# What follows a DOI that ends at an underscore drawn as a rule: the rest of the DOI — a
+# short run of digits — and then the end of the entry or its URL.
+_DOI_UNDERSCORE_TAIL_RE = re.compile(r"\s(\d{1,4})(?=\.?\s*(?:$|URL\b|https?://))")
+
+
+def _doi_of(body: str, m: re.Match[str] | None) -> str | None:
+    """The DOI ``m`` found in ``body``, with an underscore the PDF lost put back.
+
+    LaTeX's default (OT1) fonts draw ``\\_`` as a rule, not a glyph, so the text reads a
+    space where the DOI has its underscore: a Springer chapter, ``10.1007/0-387-24555-3_5``,
+    came out as the whole book, ``10.1007/0-387-24555-3``, and resolved to that.
+    """
+    if not m:
+        return None
+    doi = m.group(0).rstrip(".,;)")
+    tail = _DOI_UNDERSCORE_TAIL_RE.match(body, m.start() + len(doi))
+    return f"{doi}_{tail.group(1)}" if tail else doi
+
+
 def _parse_ref_entry(body: str) -> CitedAs:
     """Best-effort structured fields from a single PDF reference line."""
     arxiv = _ARXIV_RE.search(body)
     doi = _DOI_RE.search(body)
     url = _URL_RE.search(body)
-    authors, title = _split_author_title(body)
+    if author_note(body):  # "[Anonymous]. Title. …": no authors, and the title comes next
+        rest = re.split(r"(?i)\b(?:arxiv|doi|https?://)", without_author_note(body))[0]
+        authors, title = [], _title_from(rest)
+    else:
+        authors, title = _split_author_title(body)
     return CitedAs(
         raw=body,
         authors=authors,
@@ -897,7 +1058,7 @@ def _parse_ref_entry(body: str) -> CitedAs:
         # ("A ConvNet for the 2020s"), a page range or an arXiv id (see publication_year).
         year=publication_year(_DOI_RE.sub(" ", _ARXIV_RE.sub(" ", body)), title),
         venue=None,
-        doi=doi.group(0).rstrip(".,;)") if doi else None,
+        doi=_doi_of(body, doi),
         arxiv_id=arxiv.group(1) if arxiv else None,
         url=_despace_url(url.group(0)).rstrip(".,;)") if url else None,
     )
@@ -1272,12 +1433,20 @@ def _surname_matches(key_surname: str, ref_surname: str) -> bool:
     )
 
 
-def _bind_author_year(cite_key: str, references: dict[str, CitedAs]) -> CitedAs | None:
+def _bind_author_year(
+    cite_key: str, references: dict[str, CitedAs], *, exact_year: bool = False
+) -> CitedAs | None:
     """Match a bibkey ('yang2023leandojo') to a parsed reference by surname + year.
 
     Returns the matching :class:`CitedAs`, or ``None`` when there is no confident
     match (no surname/year match, or an unresolved tie between same-author/year
     entries — we never guess). The cite_key's trailing keyword breaks ties.
+
+    ``exact_year``: the surname and year were read off the page ("(Wang et al., 2024)"),
+    printed from the same entry as the reference list, so the year must be the entry's.
+    A bibkey is someone's label and may carry another version's year; a printed citation
+    whose year no entry has is a citation the list lacks — bound to "Wang, 2021" it hid
+    the missing entry and had another work judged.
     """
     m = _BIBKEY_RE.match(cite_key)
     if m:
@@ -1297,7 +1466,7 @@ def _bind_author_year(cite_key: str, references: dict[str, CitedAs]) -> CitedAs 
             # simply isn't in this list — the common-surname trap ("Lin, 2004" = ROUGE
             # vs the bib's only Lin, "Zeming Lin, 2022"). Then stay unresolved, never
             # bind the wrong paper (an 18-year gap is not "slight").
-            if only.year is None or abs(only.year - year) <= 3:
+            if only.year is None or (only.year == year if exact_year else abs(only.year - year) <= 3):
                 return only
         if by_surname:
             # Author-year citations carry the EXACT year, so disambiguate among
@@ -1333,9 +1502,9 @@ def _bind_author_year(cite_key: str, references: dict[str, CitedAs]) -> CitedAs 
                 hits = [c for c in pool if kw[:5] in re.sub(r"[^a-z0-9]", "", (c.title or "").lower())]
                 if len(hits) == 1:
                     return hits[0]
-            # Last resort: a UNIQUE ±1-year match (publication-year drift).
+            # Last resort: a UNIQUE ±1-year match (publication-year drift) — for a bibkey.
             near = [c for c in by_surname if c.year and abs(c.year - year) <= 1]
-            if len(near) == 1:
+            if len(near) == 1 and not exact_year:
                 return near[0]
             return None  # a genuine same-surname ambiguity — never guess
     # No surname match (incl. keyless keys like "2024bfcl" and title-name keys like
@@ -1398,7 +1567,7 @@ def _bind_from_visible_text(
     kw = (m.group(4) or "").lower() if m else ""
     bound: list[CitedAs] = []
     for surname, year in _visible_author_years(claim):
-        c = _bind_author_year(f"{surname}{year}", references)
+        c = _bind_author_year(f"{surname}{year}", references, exact_year=True)
         if c and c not in bound:
             bound.append(c)
     if len(bound) == 1:
@@ -1408,6 +1577,82 @@ def _bind_from_visible_text(
         if len(hits) == 1:
             return hits[0]
     return None
+
+
+_ENTRY_MARKER_RE = re.compile(r"^\s*(?:\[\d{1,3}\]|\d{1,3}\.)\s+")
+
+
+def _entry_letters(text: str) -> str:
+    """An entry's text as bare letters and digits, without a leading ``[n]``/``n.`` marker,
+    so line breaks, spacing and accent forms do not decide a comparison."""
+    return re.sub(r"[^a-z0-9]", "", _fold(_ENTRY_MARKER_RE.sub("", text or "")))
+
+
+def _letter_offsets(text: str) -> list[int]:
+    """For each character of :func:`_entry_letters` of ``text``, its index in ``text``."""
+    m = _ENTRY_MARKER_RE.match(text or "")
+    start = m.end() if m else 0
+    out: list[int] = []
+    for i, ch in enumerate((text or "")[start:], start=start):
+        out += [i] * len(re.sub(r"[^a-z0-9]", "", _fold(ch)))
+    return out
+
+
+def _split_at_destinations(references: dict[str, CitedAs], targets: list[str]) -> dict[str, CitedAs]:
+    """Split an entry where a hyperlink destination begins inside it.
+
+    hyperref puts each ``cite.<key>`` destination on the first line of its entry, so a
+    destination whose text opens no entry but stands within one marks two entries the
+    layout read as one. An entry that prints no authors can begin a few points right of
+    the margin, and was taken for the indented continuation of the one before it: two
+    references then shared one text, and the second had none of its own.
+
+    The split is made only where the text before the destination ends a sentence, and
+    only when exactly one entry holds the destination text.
+    """
+    out = dict(references)
+    for target in dict.fromkeys(t for t in targets if t):
+        head = _entry_letters(target)
+        if len(head) < 15:
+            continue
+        letters = {k: _entry_letters(c.raw) for k, c in out.items() if c.raw}
+        if any(raw.startswith(head) or (len(raw) >= 15 and head.startswith(raw)) for raw in letters.values()):
+            continue  # it opens an entry already
+        inside = [(k, raw.find(head)) for k, raw in letters.items() if raw.find(head) > 0]
+        if len(inside) != 1:
+            continue
+        key, at = inside[0]
+        raw = out[key].raw
+        offsets = _letter_offsets(raw)
+        if at >= len(offsets):
+            continue
+        cut = offsets[at]
+        first, second = raw[:cut].rstrip(), raw[cut:].strip()
+        if not re.search(r"[.!?][\"'”’)]?$", first):
+            continue  # not the end of an entry
+        out[key] = _parse_ref_entry(first)
+        n = 1
+        while f"{key}+{n}" in out:
+            n += 1
+        out[f"{key}+{n}"] = _parse_ref_entry(second)
+    return out
+
+
+def _bind_from_destination(target: str, references: dict[str, CitedAs]) -> CitedAs | None:
+    """Bind a hyperlink by where it points: the entry that begins with the text at its
+    destination (see :func:`~citation_verifier.extract.pdf_links._destination_lines`).
+
+    Exact whatever the bibkey spells, so it is tried first. Only a unique entry binds;
+    a destination text too short to tell entries apart binds nothing.
+    """
+    head = _entry_letters(target)
+    if len(head) < 15:
+        return None
+    entries = [(c, _entry_letters(c.raw)) for c in references.values() if c.raw]
+    hits = [c for c, raw in entries if raw.startswith(head)]
+    if not hits:  # a short entry ends inside the destination's two lines
+        hits = [c for c, raw in entries if len(raw) >= 15 and head.startswith(raw)]
+    return hits[0] if len(hits) == 1 else None
 
 
 _LINK_NAME_RE = re.compile(r"[A-ZÀ-Þ][\w'’`´¨-]+")
@@ -1538,6 +1783,7 @@ class PdfExtractor:
                     {**site, "in_grid": _in_regions(main_grids, site["span"][0])}
                     for site in extract_text_citations(claim_body, main_breaks, main_headings)
                 ]
+            references = _split_at_destinations(references, [s.get("target") or "" for s in sites])
             for site in sites:
                 cite_key = site["cite_key"]
                 span = tuple(site["span"])
@@ -1548,7 +1794,8 @@ class PdfExtractor:
                 seen.add(dedup)
                 claim_text = site["claim"]
                 cited_as = (
-                    _bind_author_year(cite_key, references)
+                    _bind_from_destination(site.get("target") or "", references)
+                    or _bind_author_year(cite_key, references, exact_year=bool(site.get("from_text")))
                     or _bind_from_visible_text(cite_key, claim_text, references)
                     or _bind_from_link_text(site.get("anchor") or "", references)
                     or CitedAs(raw="")
