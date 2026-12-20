@@ -461,7 +461,8 @@ class LLMRelevanceJudge:
             if key in self._ft_cache:
                 return self._ft_cache[key].text
         try:
-            got = full_text_with_trail(resolved)
+            search = getattr(self, "fulltext_searcher", None)
+            got = full_text_with_trail(resolved, search=search) if search else full_text_with_trail(resolved)
         except Exception as exc:  # noqa: BLE001 — fail soft: the abstract still stands
             got = FullTextResult("", tried=(f"fetching failed ({type(exc).__name__})",))
         with self._lock:
@@ -619,15 +620,18 @@ class LLMRelevanceJudge:
         # API Error: 401 …") and flags the result. Returned as an answer, that text parses
         # to no verdict at all and the failure vanishes into "inconclusive".
         kind, failure = "", ""
+        clipped = False  # the answer stopped at the output limit (see _run_messages)
         try:
             async for message in sdk.query(prompt=user, options=options):
                 if isinstance(message, sdk.AssistantMessage):
                     kind = kind or str(getattr(message, "error", "") or "")
+                    clipped = clipped or getattr(message, "stop_reason", None) == "max_tokens"
                     for block in message.content:
                         if isinstance(block, sdk.TextBlock):
                             out.append(block.text)
                 elif isinstance(message, sdk.ResultMessage):
                     usage = usage_from_result_message(message, self.model, "agentic")
+                    clipped = clipped or getattr(message, "stop_reason", None) == "max_tokens"
                     if getattr(message, "is_error", False):
                         failure = str(getattr(message, "result", "") or "") or "".join(out)
         except Exception as exc:
@@ -643,6 +647,12 @@ class LLMRelevanceJudge:
             if kind in _UNAVAILABLE_KINDS or _UNAVAILABLE_TEXT.search(said):
                 raise self._mark_unavailable(said or kind)
             raise RuntimeError(f"model call failed ({kind or 'error result'}): {said}")
+        if clipped:
+            # As on the Messages API: a clipped answer is not a judgment of the batch.
+            raise self._mark_unavailable(
+                "incomplete judgment: the model's output limit was reached; reduce the "
+                "judgment batch size"
+            )
         return "".join(out)
 
 

@@ -58,6 +58,18 @@ _SYSTEM = (
     "rely on what you remember about the work."
 )
 
+_FULLTEXT_SYSTEM = (
+    "Find an accessible full-text copy of the requested scholarly work. Search by title "
+    "and authors, then try an alternative query if needed. Search across publisher sites, "
+    "institutional repositories, author websites and public archives; do not limit search "
+    "to metadata catalogues. Prefer direct PDF links or pages with download links. A book "
+    "must match its authors: another article with the same title is not the requested work. "
+    "Return JSON only: {\"urls\": [\"...\"]}, at most five URLs that appeared in search "
+    "results. Include bibliography or technical-report index pages when they link to the "
+    "requested document. If a link is dead, search its filename or the author's publication "
+    "page. Do not invent URLs or judge any scientific claim."
+)
+
 _URL_RE = re.compile(r"https?://[^\s\"'<>\])}]+")
 
 
@@ -85,8 +97,10 @@ class WebSearcher:
     the searches returned.
     """
 
-    def __init__(self, settings: Any = None, *, model: str | None = None, max_uses: int | None = None) -> None:
+    def __init__(self, settings: Any = None, *, model: str | None = None, max_uses: int | None = None, fulltext: bool = False) -> None:
         self.settings = settings
+        self.fulltext = fulltext
+        self.system = _FULLTEXT_SYSTEM if fulltext else _SYSTEM
         self.model = model or _setting(settings, "model_bulk", "claude-haiku-4-5-20251001")
         self.max_uses = int(max_uses or _setting(settings, "web_search_max_uses", 8) or 8)
         self.mode = "messages" if _has_api_key(settings) else "sdk"
@@ -126,10 +140,10 @@ class WebSearcher:
         text: list[str] = []
         seen: list[str] = []
         finished = False
-        for _ in range(3):  # a server-side loop that pauses is resumed, a bounded number of times
+        for _ in range(1 if self.fulltext else 3):  # a server-side loop that pauses is resumed, a bounded number of times
             try:
                 resp = client.messages.create(
-                    model=self.model, max_tokens=1024, system=_SYSTEM, messages=messages, tools=tools
+                    model=self.model, max_tokens=1024, system=self.system, messages=messages, tools=tools
                 )
             except Exception as exc:
                 if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
@@ -164,12 +178,14 @@ class WebSearcher:
                 import anthropic
 
                 key = _setting(self.settings, "anthropic_api_key", None)
-                self._client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+                options = {"timeout": 45, "max_retries": 0} if self.fulltext else {}
+                self._client = anthropic.Anthropic(api_key=key, **options) if key else anthropic.Anthropic(**options)
             return self._client
 
     # ── Agent SDK (subscription) ───────────────────────────────────
     async def _run_query(self, sdk: Any, user: str) -> tuple[str, list[str], bool]:
         options = _search_options(sdk, self.model, self.max_uses)
+        options.system_prompt = self.system
         text: list[str] = []
         seen: list[str] = []
         searches = 0
@@ -296,3 +312,58 @@ def _setting(settings: Any, attr: str, default: Any) -> Any:
     if isinstance(settings, dict):
         return settings.get(attr, default)
     return getattr(settings, attr, default)
+
+
+class FullTextSearcher:
+    """Bounded full-text search adapter; results must still pass document checks."""
+
+    def __init__(self, settings=None, *, max_papers=8):
+        self.searcher = WebSearcher(settings, max_uses=2, fulltext=True)
+        self.max_papers = max_papers
+        self._cache = {}
+        self._lock = threading.Lock()
+
+    def retrieve(self, title, authors=None, year=None):
+        """Messages API: search, inspect, and follow links in one feedback loop."""
+        if self.searcher.mode != "messages":
+            return None  # subscription transport retains its existing search path
+        from ..grounding.fulltext import FullTextResult
+        from .retrieval_agent import RetrievalAgent
+
+        key = (title, "interactive")
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+            if len({k[0] for k in self._cache}) >= self.max_papers:
+                return FullTextResult("", tried=("Full-text reference budget exhausted",))
+            result = RetrievalAgent(self.searcher).retrieve(title, authors, year)
+            self._cache[key] = result
+            return result
+
+    def __call__(self, query, *, max_results=5):
+        return self._find(query, (query, 0), max_results)
+
+    def retry(self, query, failures, *, max_results=5):
+        title = re.search(r'"([^"\n]+)"', query)
+        plain = title.group(1) if title else query
+        request = (
+            f'Find a downloadable copy of "{plain}". Start with the exact title alone, '
+            'without filetype or year restrictions. Earlier downloads failed: '
+            + '; '.join(failures[:5]) +
+            '. Look for a different host, author bibliography, course page, or report index.'
+        )
+        return self._find(request, (query, 1), max_results)
+
+    def _find(self, request, key, max_results):
+        with self._lock:
+            if key not in self._cache:
+                papers = {k[0] for k in self._cache}
+                if key[0] not in papers and len(papers) >= self.max_papers:
+                    return []
+                self._cache[key] = []
+                chosen, seen = self.searcher(request)
+                self._cache[key] = list(dict.fromkeys(chosen + seen))[:max_results]
+            return self._cache[key][:max_results]
+
+    def drain_usage(self):
+        return self.searcher.drain_usage()

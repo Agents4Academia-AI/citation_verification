@@ -69,7 +69,7 @@ def _resolver_returning(cands_for):
         return cands_for(query)
 
     r._id_query_steps = lambda ref: []
-    r._title_query_steps = lambda ref, n: [(title_source, (ref,))]
+    r._title_query_steps = lambda ref, n, **kw: [(title_source, (kw.get("query") or ref,))]
     r._fetch = lambda fn, *args: fn(*args) if fn is title_source else []
     r._abstract_top_up = lambda c: ""
     return r

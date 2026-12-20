@@ -104,7 +104,7 @@ def test_via_search_returns_verified_pdf(monkeypatch):
     # search yields a URL; the fetched text contains the cited title -> accepted.
     monkeypatch.setattr(ft, "fetch_full_text_from_url", lambda u, **k: (
         "Language Models are Unsupervised Multitask Learners. Alec Radford et al. "
-        "We train on WebText..."
+        "1 Introduction\n" + "We train and evaluate language models on a large text corpus. " * 40
     ))
     out = fetch_full_text_via_search(_GPT2_TITLE, search=lambda q, **k: ["http://x/p.pdf"])
     assert out.startswith("Language Models are Unsupervised")
@@ -120,10 +120,10 @@ def test_via_search_rejects_namesake(monkeypatch):
     assert fetch_full_text_via_search(_GPT2_TITLE, search=lambda q, **k: ["http://x/p.pdf"]) == ""
 
 
-def test_full_text_search_has_no_engine_by_default(monkeypatch):
-    # Google's Custom Search API takes no new customers and DuckDuckGo blocks scripts, so no
-    # engine is wired: the default search returns nothing and nothing is fetched.
-    monkeypatch.setenv("ENABLE_WEB_SEARCH", "true")
+def test_full_text_search_handles_empty_catalogue(monkeypatch):
+    # An empty catalogue response must not trigger document downloads.
+    from citation_verifier.grounding import oa_fulltext
+    monkeypatch.setattr(oa_fulltext, "_http_get_json", lambda *a, **k: {})
     monkeypatch.setattr(ft, "fetch_full_text_from_url", lambda u, **k: (_ for _ in ()).throw(
         AssertionError("must not fetch when search returns nothing")))
     assert ft._default_web_search("anything") == []

@@ -211,3 +211,26 @@ def test_an_arxiv_id_retitled_after_it_was_cited_is_the_cited_paper():
     # No version had the cited title: the id stays reported as the author's other paper.
     out = C._arxiv_id_issues(cited, None, _Retitled([v2]), cited.raw)
     assert out and "a paper by the cited first author under another title" in out[0]
+
+
+def test_a_work_indexed_under_its_main_title_alone_is_found_by_it(offline):
+    """The record has the main title only; the whole cited title finds nothing."""
+    asked = []
+
+    def openalex(query, *a, **k):
+        asked.append(query)
+        if query == "Regularization Matters in Policy Optimization":
+            return [_row("openalex", "Regularization Matters in Policy Optimization",
+                         ["Zhuang Liu", "Xuanlin Li"], 2019)]
+        return []
+
+    offline.setattr(paper_lookup, "search_openalex_by_title", openalex)
+    ref = ("Zhuang Liu, Xuanlin Li, Bingyi Kang, Trevor Darrell. Regularization Matters in Policy "
+           "Optimization - An Empirical Study on Continuous Control. ICLR 2021.")
+    found = MultiSourceResolver(validate_urls=False).resolve("k", ref)
+    assert found is not None and found.title == "Regularization Matters in Policy Optimization"
+    assert asked[-1] == "Regularization Matters in Policy Optimization"
+    # by another first author, the main title alone is another work
+    other = ("Wei Zhang, Ada Roe. Regularization Matters in Policy Optimization - An Empirical Study "
+             "on Continuous Control. ICLR 2021.")
+    assert MultiSourceResolver(validate_urls=False).resolve("k", other) is None

@@ -515,5 +515,5 @@ def test_a_list_page_reports_the_innermost_cause(monkeypatch):
     assert ft.fetch_full_text_from_url(LIST_URL, title=TITLE, report=report) == ""
     assert report["note"] == (
         "stat.example.edu links the work's PDF, but cdn.example.net: the PDF is a scan with no text "
-        "layer, and no model in this run reads scans"
+        "layer, and nothing in this run reads it (no local OCR, no model)"
     )

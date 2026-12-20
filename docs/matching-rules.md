@@ -23,7 +23,7 @@ naming another item ("Erratum", "Book review") is not on it.
 | two titles are the same when | example |
 |---|---|
 | the words are equal | "Deep Residual Learning…" = "deep residual learning…" |
-| the content words are equal, in any order or with other function words; a word and its plural with "s" count as one word | "Probability inequalities for sum of …" = "… for Sums of …"; "GAN" = "GANs" |
+| the content words are equal, in any order or with other function words; a word and its plural with "s" count as one word (in the cited order only, when the record names another first author: §3) | "Probability inequalities for sum of …" = "… for Sums of …"; "GAN" = "GANs" |
 | the same words written another way: a hyphen or space joining or splitting a word, British or American spelling (-ise/-ize, -yse/-yze, -our/-or, -lling/-ling, a fixed list: centre, programme, catalogue, defence, …), a number as a word or a digit (one … ten) | "mis-match" = "mismatch"; "end-to-end" = "end to end"; "normalising" = "normalizing"; "modelling human behaviour" = "modeling human behavior"; "two-stage" = "2-stage" |
 | the same words but for one letter added or dropped in one word, both forms six letters or more — a typo, in the citation or in the record | "probabililty" = "probability" (arXiv's record); "fiteen" = "fifteen" (a repository's page) |
 | one is the other without its subtitle, set apart by a colon, a spaced dash, an em dash, or a question mark followed by more words | "Llemma" = "Llemma: An open language model for mathematics" |
@@ -136,8 +136,12 @@ trailing affiliation letter ("Arnaud Doucet B"), and "Jr."/"III".
      cited title's main title or its subtitle ("SafeAgent: A survey of LLMs" cites "A
      Survey of LLMs").
    - **Another first author**: only a record with **the whole cited title** (rule 1,
-     without dropping a main title or subtitle) is the cited work — a real title under
-     invented authors, reported as an author finding (§4). Not on a short title (two
+     without dropping a main title or subtitle) **with its content words in the cited
+     order** is the cited work — a real title under invented authors, reported as an
+     author finding (§4). Function words may still differ; the order of the others may
+     not ("Deep reinforcement learning for limit order book-based market making" is not
+     "Deep Reinforcement Learning-Based Market Making in Limit Order Books" by someone
+     else). Not on a short title (two
      content words or fewer: "Deep learning", "Genie 2"), which namesakes share; and a
      part of the cited title by other people is another work ("Fifteen years later" is
      not "A tutorial on particle filtering and smoothing: Fifteen years later"). Such a

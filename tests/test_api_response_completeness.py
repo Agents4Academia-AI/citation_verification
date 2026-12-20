@@ -62,3 +62,31 @@ def test_grouped_output_allowance_has_headroom_and_remains_bounded():
     assert _max_output_tokens(1) >= 4096
     assert _max_output_tokens(9) >= 256 * 9
     assert _max_output_tokens(1000) == 16384
+
+
+def test_a_clipped_answer_on_the_subscription_transport_is_rejected_too():
+    import asyncio
+
+    class Text:
+        def __init__(self, text):
+            self.text = text
+
+    class Assistant:
+        def __init__(self, stop_reason):
+            self.content, self.error, self.stop_reason = [Text(PREFIX)], None, stop_reason
+
+    class Result:
+        is_error, result, stop_reason, usage, total_cost_usd = False, "", None, None, None
+
+    def sdk_with(stop_reason):
+        async def query(prompt, options):
+            yield Assistant(stop_reason)
+            yield Result()
+
+        return SimpleNamespace(query=query, AssistantMessage=Assistant, ResultMessage=Result, TextBlock=Text,
+                               ClaudeAgentOptions=lambda **kw: SimpleNamespace(**kw))
+
+    judge = LLMRelevanceJudge(mode="query")
+    assert asyncio.run(judge._run_query(sdk_with("end_turn"), "system", "user")) == PREFIX
+    with pytest.raises(ModelUnavailable, match="output limit"):
+        asyncio.run(judge._run_query(sdk_with("max_tokens"), "system", "user"))

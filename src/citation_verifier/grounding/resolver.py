@@ -44,6 +44,7 @@ from .title_match import (
     numerals,
     same_title,
     same_title_as_parsed,
+    split_title,
 )
 
 if TYPE_CHECKING:  # avoid importing config eagerly; it is an optional sibling
@@ -456,6 +457,18 @@ def _title_numerals_read(title: str) -> list[list[str]]:
     return out
 
 
+def _main_title_query(reference: str) -> str:
+    """The cited title's main title, to ask the indexes for when the whole title found
+    nothing: the part before a colon, a spaced dash, an em dash or a question mark that
+    more words follow (:func:`~.title_match.split_title`), of three words at least —
+    or ``""``."""
+    titles = _likely_titles(reference)
+    if not titles:
+        return ""
+    main, _sub = split_title(titles[0])
+    return main if len(main.split()) >= 3 else ""
+
+
 def _query_title(title: str) -> str:
     """The words an index is asked for: the part after the first colon, when that part
     is at least three words and no shorter than the part before it; else the title.
@@ -752,7 +765,7 @@ class MultiSourceResolver:
         return _dedupe_candidates(rows)
 
     def _title_query_steps(
-        self, reference: str, max_results: int = 4
+        self, reference: str, max_results: int = 4, *, query: str | None = None
     ) -> list[tuple[Any, tuple[Any, ...]]]:
         """One query per index, by the cited title alone, in a fixed order: Semantic
         Scholar, Crossref, arXiv, OpenAlex, Open Library (books only), OpenReview.
@@ -767,12 +780,15 @@ class MultiSourceResolver:
         (:func:`_query_title`), so a prefix the record lacks ("I Speak, You Verify: …")
         costs nothing — except at Semantic Scholar, whose ``/match`` compares whole titles
         and does not find a record that has the main title when asked without it.
+
+        ``query``: ask every index for these words instead (the cited main title, on the
+        second round of :meth:`resolve`).
         """
         titles = _likely_titles(reference)
         if not titles:
             return []
-        title = titles[0]
-        query = _query_title(title)
+        title = query or titles[0]
+        query = query or _query_title(title)
         oa_key = getattr(self.settings, "openalex_api_key", None)
         steps: list[tuple[Any, tuple[Any, ...]]] = [
             (paper_lookup.search_semantic_scholar_match, (title,)),
@@ -1054,19 +1070,32 @@ class MultiSourceResolver:
         fallback = None
         thin: Resolved | None = None
         pool: list[Candidate] = []
-        for fn, args in self._title_query_steps(reference, 4):
-            cands = self._fetch(fn, *args)
-            pool += cands
-            match = self._match(reference, cands)
-            if match is None:
-                continue
-            if all(standing(match)):
-                if not _is_thin(match):
-                    return match
-                thin = thin or match
-                continue
-            if fallback is None or standing(match) > standing(fallback):
-                fallback = match
+        #    An index can hold a work under its main title alone ("Regularization Matters
+        #    in Policy Optimization" for the cited "… - An Empirical Study on Continuous
+        #    Control"), and a search by the whole cited title then finds nothing. When no
+        #    index returned the cited title, the indexes are asked once more by the main
+        #    title. The title rules are unchanged: a record with only the main title is
+        #    the cited work only by the cited first author.
+        rounds = [None]
+        main = _main_title_query(reference)
+        if main:
+            rounds.append(main)
+        for query in rounds:
+            if query is not None and (thin is not None or fallback is not None):
+                break
+            for fn, args in self._title_query_steps(reference, 4, query=query):
+                cands = self._fetch(fn, *args)
+                pool += cands
+                match = self._match(reference, cands)
+                if match is None:
+                    continue
+                if all(standing(match)):
+                    if not _is_thin(match):
+                        return match
+                    thin = thin or match
+                    continue
+                if fallback is None or standing(match) > standing(fallback):
+                    fallback = match
         if thin is not None:
             # Over the whole pool a record that can be read is preferred — one step's
             # winner can be the unreadable twin of a readable record that step ranked
@@ -1127,9 +1156,10 @@ class MultiSourceResolver:
         #      name rules): it is the cited work, also when the record has only the cited
         #      title's main title or its subtitle ("SafeAgent: A Survey of LLMs" cites "A
         #      Survey of LLMs");
-        #    - another person: only a record with the WHOLE cited title is the cited work
-        #      — its people are then a finding about the citation (a real title credited to
-        #      invented authors) — and not on a short title, which namesakes share
+        #    - another person: only a record with the WHOLE cited title, its content words
+        #      in the cited order, is the cited work — its people are then a finding about
+        #      the citation (a real title credited to invented authors) — and not on a
+        #      short title, which namesakes share
         #      ("Deep learning", "Genie 2"); a part of the cited title by other people is
         #      another work ("Fifteen years later" is not "A tutorial on particle
         #      filtering and smoothing: Fifteen years later");
@@ -1158,6 +1188,11 @@ class MultiSourceResolver:
         def same(c: Candidate) -> bool:
             return whole(c) or any(same_title_as_parsed(t, c.title) for t in titles)
 
+        def whole_in_order(c: Candidate) -> bool:
+            return any(same_title_as_parsed(t, c.title, parts=False, ordered=True) for t in titles) or any(
+                same_title(t, c.title, parts=False, ordered=True) for t in sentences
+            )
+
         ref_venues = _venues_named(reference)
         ranked = sorted(
             (
@@ -1182,7 +1217,7 @@ class MultiSourceResolver:
             if not is_same:
                 break  # ranked: no later candidate has the cited title
             first = _first_author_agrees(reference, c)
-            if first is False and (not is_whole or short):
+            if first is False and (not is_whole or short or not whole_in_order(c)):
                 continue
             if first is None:
                 near = ref_year is None or c.year is None or abs(c.year - ref_year) <= YEAR_CORROBORATION_WINDOW

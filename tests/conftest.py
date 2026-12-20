@@ -25,6 +25,13 @@ SPEC_FILE = REPO_ROOT / "spec" / "v0.1" / "record.schema.json"
 
 
 @pytest.fixture(autouse=True)
+def _no_local_ocr(monkeypatch):
+    """Tests do not run whatever OCR engine the machine has installed; the ones about OCR
+    install a fake reader."""
+    monkeypatch.setenv("CITATION_VERIFIER_LOCAL_OCR", "0")
+
+
+@pytest.fixture(autouse=True)
 def _closed_breakers():
     """Every test starts with every source's breaker closed (they are process-wide)."""
     from citation_verifier.grounding import paper_lookup

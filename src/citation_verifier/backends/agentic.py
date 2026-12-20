@@ -84,6 +84,12 @@ class AgenticBackend(BaseBackend):
                 self.web_searcher = WebSearcher(settings)
             except Exception:  # noqa: BLE001 — never let search wiring break the run
                 self.web_searcher = None
+        self.fulltext_searcher = None
+        if built_judge and _setting(settings, "enable_web_search", True):
+            from .web_search import FullTextSearcher
+
+            self.fulltext_searcher = FullTextSearcher(settings)
+            self.judge.fulltext_searcher = self.fulltext_searcher
         # The scan seam: a cited work whose PDF is a scan (no text layer) is read by a
         # model. Like the search, only in runs that built the model judge. Injected for tests.
         self.scan_reader = _setting(settings, "scan_reader", None)
@@ -142,6 +148,11 @@ class AgenticBackend(BaseBackend):
         # Fold a self-accounting LLM judge's REAL token/cost usage into the run.
         self._fold_judge_usage(usage)
         self._fold_scan_usage(usage, result)
+        if self.fulltext_searcher is not None:
+            search_usage = self.fulltext_searcher.drain_usage()
+            usage.add(search_usage)
+            bucket = usage.by_tier.setdefault(ModelTier.BULK.value, RunUsage(backend=self.name))
+            bucket.add(search_usage)
         usage.wall_seconds = sw.seconds
 
         # Deterministic severity for every record (never judged).

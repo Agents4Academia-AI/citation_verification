@@ -135,6 +135,23 @@ def test_a_part_of_the_cited_title_needs_the_first_author():
     assert _resolver()._match(ref, [Candidate(authors=["Wei Zhang", "Ada Roe"], **part)]) is None
 
 
+def test_another_first_author_needs_the_cited_word_order():
+    ref = "Ada Roe, Ben Moe. Deep reinforcement learning for limit order book-based market making. 2021."
+    reordered = dict(source="crossref", title="Deep Reinforcement Learning-Based Market Making in Limit Order Books",
+                     year=2021)
+    # the same people: the content words in another order are still the cited title
+    assert _resolver()._match(ref, [Candidate(authors=["Ada Roe"], **reordered)]) is not None
+    # another first author: the content words must come in the cited order
+    assert _resolver()._match(ref, [Candidate(authors=["Wei Zhang"], **reordered)]) is None
+    # ... but function words may differ
+    same_order = dict(source="crossref", title="Deep Reinforcement Learning for the Limit Order Book-Based Market Making",
+                      year=2021)
+    assert _resolver()._match(ref, [Candidate(authors=["Wei Zhang"], **same_order)]) is not None
+    assert same_title("Probability inequalities for sum of bounded variables",
+                      "Probability inequalities for sums of bounded variables", ordered=True)
+    assert not same_title("market making in limit order books", "limit order book market making", ordered=True)
+
+
 def test_a_short_title_by_other_people_is_a_namesake():
     ref = "Ada Roe, Ben Moe. Deep learning. 2016."
     other = Candidate(source="crossref", title="Deep Learning", authors=["Ian Goodfellow", "Yoshua Bengio"], year=2016)

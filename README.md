@@ -198,7 +198,7 @@ export ANTHROPIC_API_KEY=…     # only to use the API instead of the Claude Cod
 
 | Variable | Enables (absent ⇒ skipped, fail-soft) |
 |---|---|
-| `ANTHROPIC_API_KEY` | LLM backends via the API instead of your Claude Code subscription. |
+| `ANTHROPIC_API_KEY` | LLM backends via the API instead of your Claude Code subscription. Only the API takes a sampling temperature: the citation judge asks for 0 there, while the subscription transport has no such setting, so repeated runs on it vary more. |
 | `S2_API_KEY` | The Semantic Scholar grounding source. |
 | `OPENALEX_API_KEY` | OpenAlex grounding **and** open-access full-text PDF lookup. Keyless works, but draws on a small daily budget shared by every client on the same IP — on a shared server it runs out and OpenAlex answers nothing until midnight UTC. A key has its own budget. |
 | `UNPAYWALL_EMAIL` | Unpaywall as an open-access full-text source (needs a contact email, no key). |
@@ -261,3 +261,21 @@ instructions and transport headers are outside this record. Credentials are neve
 included. The files contain manuscript passages and cited source text, so keep them
 with the run's private artifacts (owner-only permissions) and out of shared result
 packages. Direct `LLMRelevanceJudge` callers can set `Settings(judge_audit_dir=...)`.
+
+### Full-text retrieval
+
+The cited work's text is fetched by its arXiv id, the record's link and its DOI, then
+from publisher APIs, then by searching for its title. A document fetched by the work's
+own identifier is taken unless it is plainly something else (slides, a reading list, a
+cover sheet, a LaTeX wrapper); one found by searching must also carry the whole title and
+every cited author's surname in its opening. A publisher's preview is read but labelled
+as the first pages, never as the whole work. For a long PDF (a book), the pages that match
+the claim are selected and judged as its text.
+
+Optional `OPENROUTER_API_KEY` enables Parallel and Exa search fallbacks.
+`ELSEVIER_API_KEY`, `SPRINGER_API_KEY` and `WILEY_API_KEY` enable the matching
+publisher routes. Scanned pages are read by local OCR (Tesseract, or macOS Vision)
+when available, and by the model scan reader otherwise (`CITATION_VERIFIER_LOCAL_OCR=0`
+turns local OCR off). Successful text and downloaded PDFs stay under
+`CITATION_VERIFIER_CACHE`; download errors, document checks and selected page ranges
+are recorded there.

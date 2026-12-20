@@ -9,8 +9,11 @@ Document Analysis" by other people is a different work. Two titles are one title
   symbol a title spells out reads as its word — "$\\infty$-ESS" is "infinity-ESS" — and an
   index's editorial tag such as "(Corresp.)" is no part of the title);
 - they use the same content words in another order or with other function words — a
-  word and its plural with an "s" counting as one ("sum" and "Sums", "GAN" and "GANs");
-  or
+  word and its plural with an "s" counting as one ("sum" and "Sums", "GAN" and "GANs").
+  Where the order must hold (``ordered=True``: the record names another first author),
+  the content words must come in the same order — "Deep reinforcement learning for limit
+  order book-based market making" is not "Deep Reinforcement Learning-Based Market Making
+  in Limit Order Books" by someone else; or
 - they are the same words written another way: a hyphen or a space joining or
   splitting a word ("mis-match" / "mismatch", "end-to-end" / "end to end"), British or
   American spelling ("normalising" / "normalizing", "modelling" / "modeling",
@@ -141,12 +144,15 @@ def _parts(title: str) -> tuple[str, str]:
     return (main, sub) if main and sub else ("", "")
 
 
-def same_title(a: str | None, b: str | None, *, parts: bool = True) -> bool:
+def same_title(a: str | None, b: str | None, *, parts: bool = True, ordered: bool = False) -> bool:
     """True when ``a`` and ``b`` are one title (see the module docstring).
 
     ``parts=False``: the whole titles only — one without its subtitle or its main title
     does not count. Used where a part is not enough: a record whose title is only the
     cited subtitle ("Fifteen years later") by other people is another work.
+
+    ``ordered=True``: the content words in the same order — function words may still
+    differ. Used where the people do not identify the work either.
 
     Returns True when either side is empty: there is nothing to tell apart.
     """
@@ -155,9 +161,14 @@ def same_title(a: str | None, b: str | None, *, parts: bool = True) -> bool:
         return True
     if _same_words(na, nb):
         return True
-    ca, cb = content_tokens(a), content_tokens(b)
-    if ca and {_word_key(t) for t in ca} == {_word_key(t) for t in cb} and numerals(a) == numerals(b):
-        return True
+    if ordered:
+        ka, kb = _content_sequence(na), _content_sequence(nb)
+        if ka and ka == kb:
+            return True
+    else:
+        ca, cb = content_tokens(a), content_tokens(b)
+        if ca and {_word_key(t) for t in ca} == {_word_key(t) for t in cb} and numerals(a) == numerals(b):
+            return True
     if not parts:
         return False
     for longer, shorter in ((a, nb), (b, na)):
@@ -165,6 +176,11 @@ def same_title(a: str | None, b: str | None, *, parts: bool = True) -> bool:
         if any(part and _same_words(shorter, part) for part in (main, sub)):
             return True
     return False
+
+
+def _content_sequence(normalised: str) -> list[str]:
+    """The content words of a normalised title, in order and in one spelling."""
+    return [_word_key(t) for t in normalised.split() if len(t) > 1 and t not in _STOP]
 
 
 def _same_words(na: str, nb: str) -> bool:
@@ -272,7 +288,9 @@ def title_heads(title: str) -> list[str]:
     return [title[: m.start()].strip() for m in _GLUE_RE.finditer(title or "")]
 
 
-def same_title_as_parsed(parsed: str | None, title: str | None, *, parts: bool = True) -> bool:
+def same_title_as_parsed(
+    parsed: str | None, title: str | None, *, parts: bool = True, ordered: bool = False
+) -> bool:
     """Is ``title`` (a record's) the title a parser read as ``parsed``?
 
     :func:`same_title`, or the parser ran on past the title's end: the part of ``parsed``
@@ -281,10 +299,10 @@ def same_title_as_parsed(parsed: str | None, title: str | None, *, parts: bool =
     863–871") is ``title``, word for word, with at least two content words — never a
     part cut elsewhere, never the title's end.
     """
-    if same_title(parsed, title, parts=parts):
+    if same_title(parsed, title, parts=parts, ordered=ordered):
         return True
     return any(
-        len(content_tokens(head)) >= 2 and same_title(head, title, parts=parts)
+        len(content_tokens(head)) >= 2 and same_title(head, title, parts=parts, ordered=ordered)
         for head in title_heads(parsed or "")
     )
 

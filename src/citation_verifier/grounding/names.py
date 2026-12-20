@@ -260,3 +260,27 @@ def same_person(a: str, b: str) -> bool:
             if kx & surname_keys(y.surname) and _given_agree(x.given, y.given):
                 return True
     return False
+
+
+def surname_printed(name: str, text: str) -> bool:
+    """Is a surname ``name`` can be read with printed in ``text`` (a document's opening)?
+
+    Every reading of the name is tried (:func:`_readings`), with the written variants of
+    its surname (:func:`surname_keys`). The surname must stand as a whole word, ignoring
+    case, accents, hyphens and spaces inside it ("Van den Berg", "Pérez-Cruz"). A surname
+    of four letters or more may also run on into the letters around it — a PDF that
+    letter-spaces ("B o u c h e r o n") or glues ("andCharlesElkan") its byline; a
+    shorter one may not ("Li" is inside half the words of any text).
+    """
+    folded = _fold(text)
+    words = re.findall(r"[^\W\d_]+", folded)
+    joined = " " + " ".join(words) + " "
+    letters = "".join(words)
+    for reading in _readings(name):
+        for key in surname_keys(reading.surname):
+            if not key:
+                continue
+            spaced = r"\s*".join(map(re.escape, key))
+            if re.search(rf" {spaced} ", joined) or (len(key) >= 4 and key in letters):
+                return True
+    return False

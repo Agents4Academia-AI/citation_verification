@@ -48,9 +48,6 @@ from ..grounding.title_match import (
 from ..interfaces import Resolver
 from ..schema import CitationRecord, CitedAs, Evidence, Exists, MatchMethod, Resolved
 
-# rapidfuzz threshold above which two author/venue/title strings are "the same".
-_SAME_THRESHOLD = 88.0
-
 
 def fill_correctness(record: CitationRecord, *, resolver: Resolver, web: Any = None) -> CitationRecord:
     """Fill ``exists`` / ``resolved`` / ``metadata_issues`` / ``evidence``.
@@ -720,8 +717,6 @@ def _arxiv_id_issues(cited: CitedAs, resolved: Resolved | None, resolver: Any, r
         except Exception:  # noqa: BLE001 — fail soft
             found = None
         return [f"arXiv id {cited_id} does not exist: arXiv has no paper with that id"] if found is False else []
-    from rapidfuzz import fuzz  # a core dependency; imported here to keep import cheap
-
     raw = _norm(cited.raw or "")
     prefix = f"arXiv id {cited_id} lacks its archive prefix"
 
@@ -767,8 +762,10 @@ def _arxiv_id_issues(cited: CitedAs, resolved: Resolved | None, resolver: Any, r
         lead = f"{prefix}; arXiv:{_ARXIV_VERSION_RE.sub('', kin.arxiv_id)} is" if bare else f"arXiv id {cited_id} is"
         return [f"{lead} a paper by the cited first author under another title: {_arxiv_work(kin)}"]
 
-    target = _norm(cited.title or (resolved.title if resolved else "") or cited.raw or "")
-    other = max(records, key=lambda c: fuzz.token_set_ratio(_norm(c.title or ""), target))
+    # Which record to name: the one sharing the most content words with the cited title
+    # (a count, used for the message only — the finding is the same whichever is named).
+    target = content_tokens(cited.title or (resolved.title if resolved else "") or cited.raw or "")
+    other = max(records, key=lambda c: len(content_tokens(c.title or "") & target))
     if bare:
         return [f"{prefix}, and no paper with that number is the cited work; the closest is {_arxiv_work(other)}"]
     return [f"arXiv id {cited_id} names another paper: {_arxiv_work(other)}"]
@@ -1057,12 +1054,17 @@ def _is_subsequence(needle: str, haystack: str) -> bool:
 def _unlisted_venues_match(cited: str, canonical: str) -> bool:
     """The general tests, for a venue the alias table does not list.
 
-    Without the table there is only the shape of the two strings to go on: they are close
-    as strings; one is the other abbreviated word by word ("Comput. Educ. Artif. Intell." /
-    "Computers and Education: Artificial Intelligence"); or one is an acronym whose
-    letters are, in order, among the initials of the other's words. Permissive on purpose —
-    with nothing known about either venue, a miss costs one unreported detail and a false
-    report is an accusation.
+    Without the table there is only the shape of the two strings to go on, compared by
+    fixed rules, never a similarity score: one contains the other (:func:`_strings_match`:
+    "Proceedings of the 38th International Conference on Machine Learning" contains
+    "International Conference on Machine Learning"); they are the same words by the title
+    rules once numbers are set aside (another order, function words, "&" for "and",
+    spelling, a plural, a letter added or dropped: "Transactions on Pattern Analysis and
+    Machine Intelligence, IEEE"); one is the other abbreviated word by word ("Comput.
+    Educ. Artif. Intell." / "Computers and Education: Artificial Intelligence"); or one is
+    an acronym whose letters are, in order, among the initials of the other's words.
+    Permissive on purpose — with nothing known about either venue, a miss costs one
+    unreported detail and a false report is an accusation.
     """
     if _strings_match(cited, canonical) or venues.is_abbreviation_of(cited, canonical):
         return True
@@ -1363,20 +1365,21 @@ def _reference_string(record: CitationRecord) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
-def _strings_match(a: str, b: str, thresh: float = _SAME_THRESHOLD) -> bool:
+def _strings_match(a: str, b: str) -> bool:
+    """Two venue strings are one venue's name by fixed rules: one contains the other
+    (also with the spaces dropped: "Scale-Invariant" / a PDF's glued "scaleinvariant"), or
+    they are the same words by the title rules once the numbers — years, editions,
+    volume and meeting numbers — are set aside."""
     a2, b2 = _norm(a), _norm(b)
     if not a2 or not b2:
         return True  # nothing to contradict
     if a2 in b2 or b2 in a2:
         return True
-    # Tolerate a lost hyphen/space ("Scale-Invariant" vs PDF-glued "scaleinvariant"):
-    # compare with all spaces removed before flagging a mismatch.
     a3, b3 = a2.replace(" ", ""), b2.replace(" ", "")
     if a3 in b3 or b3 in a3:
         return True
-    from rapidfuzz import fuzz
-
-    return fuzz.token_sort_ratio(a2, b2) >= thresh
+    a4, b4 = (re.sub(r"\b\w*\d\w*\b", " ", x) for x in (a2, b2))
+    return bool(a4.strip() and b4.strip()) and same_title(a4, b4, parts=False)
 
 
 _INITIALS_TOKEN_RE = re.compile(r"^[A-Z](?:[.\-]?[A-Z]){0,3}\.?$")

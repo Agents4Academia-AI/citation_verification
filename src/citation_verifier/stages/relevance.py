@@ -467,15 +467,38 @@ def _escalate_to_full_text(
         ftr = fulltext_cache[key]
         if not ftr:
             continue
+        from ..grounding.targeted_pdf import evidence_for_claim
+
+        targeted = evidence_for_claim(ftr.url, rec.claim.text)
         sections = split_sections(ftr.text)
-        whole = len(ftr.text) <= _WHOLE_PAPER_CHARS and PREVIEW_LABEL not in (ftr.source or "")
-        if len(ftr.text) <= _WHOLE_PAPER_CHARS:
+        # What counts as the work's full text, so that "searched, not found" may be said of
+        # it: the complete text; for a long book, the pages selected for the claim; a scan
+        # read up to the OCR page cap. Not a publisher's preview, which is only the first
+        # pages, nor excerpts picked from a long text.
+        whole = PREVIEW_LABEL not in (ftr.source or "") and (
+            targeted is not None or len(ftr.text) <= _WHOLE_PAPER_CHARS
+        )
+        if targeted is not None:
+            if not targeted['text']:
+                verdicts[pos] = RelevanceVerdict(
+                    SupportsClaim.INCONCLUSIVE,
+                    justification='Relevant pages could not be extracted: ' + targeted['reason'],
+                )
+                continue
+            heading = 'selected PDF pages ' + ', '.join(map(str, targeted['pages']))
+            chunks = [(heading, targeted['text'])]
+            evidence = ('[the pages of the cited work selected for this claim (PDF pages '
+                        + ', '.join(map(str, targeted['pages'])) + f" of {targeted.get('total_pages', '?')}"
+                        + '), read as its text for this claim]\n' + targeted['text'])
+        elif len(ftr.text) <= _WHOLE_PAPER_CHARS:
             # A publisher's preview is the first pages: called the complete text, what it
             # does not say would read as what the work does not say.
             head = (
                 "[the first pages of the cited work only — a publisher preview; the rest "
                 "of the work was not available]"
                 if PREVIEW_LABEL in (ftr.source or "")
+                else "[text of the cited work, read from its scanned pages]"
+                if 'were not read]' in ftr.text
                 else "[complete text of the cited paper]"
             )
             evidence = f"{head}\n{ftr.text}"
@@ -498,7 +521,11 @@ def _escalate_to_full_text(
                 "full_text": whole,
             }
         )
-        esc_meta.append((pos, evidence, ftr.text, ftr.source, ftr.url))
+        source_text = targeted['text'] if targeted is not None else ftr.text
+        source_label = ftr.source
+        if targeted is not None:
+            source_label += ' (selected PDF pages ' + ', '.join(map(str, targeted['pages'])) + ')'
+        esc_meta.append((pos, evidence, source_text, source_label, ftr.url))
 
     if not esc_items:
         return verdicts, {}

@@ -229,3 +229,17 @@ def test_empty_and_unknown_input():
     assert V.venue_ids("") == frozenset() and V.venue_ids(None) == frozenset()
     assert V.compare_venues("", "ICML") == V.UNKNOWN
     assert C._venue_issue("", "ICML") is None and C._venue_issue("ICML", "") is None
+
+
+def test_an_unlisted_venue_is_compared_by_fixed_rules_not_a_score():
+    from citation_verifier.stages.correctness import _unlisted_venues_match as same
+
+    # the same words in another order, "&" for "and", a number set aside
+    assert same("IEEE Transactions on Pattern Analysis and Machine Intelligence",
+                "Transactions on Pattern Analysis and Machine Intelligence, IEEE")
+    assert same("Computers & Education", "Computers and Education")
+    assert same("Journal of Machine Learning Research", "Journal of Machine Learning Research 21")
+    # similar strings are other venues
+    assert not same("Biometrika", "Biometrics")
+    assert not same("Neural Computation", "Neural Computing and Applications")
+    assert not same("Physical Review Letters", "Physical Review E")
